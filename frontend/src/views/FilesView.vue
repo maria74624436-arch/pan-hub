@@ -1,11 +1,12 @@
 <template>
   <div class="files-container" :class="{ 'is-mobile': isMobile }">
+    <div class="files-surface">
     <!-- 面包屑导航 -->
     <div class="breadcrumb-bar">
       <el-breadcrumb separator="/">
         <el-breadcrumb-item :class="{ 'is-last': pathParts.length === 0 }">
           <span class="crumb-link" @click="navigateToDir('/')">
-            <el-icon>
+            <el-icon :size="14">
               <HomeFilled/>
             </el-icon>
             <span v-if="!isMobile">根目录</span>
@@ -53,7 +54,8 @@
             trigger="click"
         >
           <el-button
-              type="warning"
+              type="primary"
+              plain
               :loading="batchDownloading || batchDeleting || batchCopying || batchMoving"
           >
             <el-icon><Operation /></el-icon>
@@ -93,25 +95,24 @@
             </el-dropdown-menu>
           </template>
         </el-dropdown>
-        <el-button type="primary" @click="showCreateFolderDialog">
-          <el-icon><FolderAdd /></el-icon>
-          新建文件夹
-        </el-button>
-        <el-button type="success" @click="showFilePicker = true" >
+        <el-button type="primary" @click="showFilePicker = true">
           <el-icon><Upload /></el-icon>
           上传
         </el-button>
-        <el-button type="warning" @click="showTransferDialog = true">
+        <el-button @click="showCreateFolderDialog">
+          <el-icon><FolderAdd /></el-icon>
+          新建文件夹
+        </el-button>
+        <el-button @click="showTransferDialog = true">
           <el-icon><Share /></el-icon>
           转存
         </el-button>
-        <el-button type="danger" @click="showShareDirectDownloadDialog = true">
+        <el-button @click="showShareDirectDownloadDialog = true">
           <el-icon><Download /></el-icon>
           分享直下
         </el-button>
-        <el-button type="primary" @click="refreshFileList">
+        <el-button title="刷新当前目录" @click="refreshFileList">
           <el-icon><Refresh /></el-icon>
-          刷新
         </el-button>
       </div>
 
@@ -155,7 +156,8 @@
             trigger="click"
         >
           <el-button
-              type="warning"
+              type="primary"
+              plain
               circle
               :loading="batchDownloading || batchDeleting || batchCopying || batchMoving"
               title="批量操作"
@@ -195,19 +197,19 @@
             </el-dropdown-menu>
           </template>
         </el-dropdown>
-        <el-button type="primary" circle @click="showCreateFolderDialog">
-          <el-icon><FolderAdd /></el-icon>
-        </el-button>
-        <el-button type="success" circle @click="showFilePicker = true">
+        <el-button type="primary" circle title="上传" @click="showFilePicker = true">
           <el-icon><Upload /></el-icon>
         </el-button>
-        <el-button type="warning" circle @click="showTransferDialog = true">
+        <el-button circle title="新建文件夹" @click="showCreateFolderDialog">
+          <el-icon><FolderAdd /></el-icon>
+        </el-button>
+        <el-button circle title="转存" @click="showTransferDialog = true">
           <el-icon><Share /></el-icon>
         </el-button>
-        <el-button type="danger" circle @click="showShareDirectDownloadDialog = true" title="分享直下">
+        <el-button circle title="分享直下" @click="showShareDirectDownloadDialog = true">
           <el-icon><Download /></el-icon>
         </el-button>
-        <el-button type="primary" circle @click="refreshFileList">
+        <el-button circle title="刷新" @click="refreshFileList">
           <el-icon><Refresh /></el-icon>
         </el-button>
       </div>
@@ -244,72 +246,82 @@
           :default-sort="{ prop: 'server_filename', order: 'ascending' }"
           :row-class-name="getRowClassName"
       >
-        <el-table-column type="selection" width="55" />
-        <el-table-column label="文件名" min-width="400" prop="server_filename" sortable="custom">
+        <el-table-column type="selection" width="48" />
+        <el-table-column label="文件名" min-width="380" prop="server_filename" sortable="custom">
           <template #default="{ row }">
             <div class="file-name" :title="(row.is_encrypted || row.is_encrypted_folder) ? `加密${row.isdir === 1 ? '文件夹' : '文件'}: ${row.server_filename}` : ''">
-              <el-icon :size="20" class="file-icon">
-                <Folder v-if="row.isdir === 1"/>
-                <Document v-else/>
-              </el-icon>
-              <span>{{ getDisplayName(row) }}</span>
-              <el-tag v-if="row.is_encrypted || row.is_encrypted_folder" type="warning" size="small" class="encrypted-tag">
+              <span
+                  class="file-icon-badge"
+                  :style="getFileBadge(getDisplayName(row), row.isdir === 1).style"
+              >
+                <el-icon :size="17" class="file-icon">
+                  <component :is="getFileBadge(getDisplayName(row), row.isdir === 1).icon" />
+                </el-icon>
+              </span>
+              <span class="file-name-text">{{ getDisplayName(row) }}</span>
+              <el-tag v-if="row.is_encrypted || row.is_encrypted_folder" type="warning" size="small" effect="light" class="encrypted-tag">
                 加密
               </el-tag>
             </div>
           </template>
         </el-table-column>
 
-        <el-table-column label="大小" width="120" prop="size" sortable="custom">
+        <el-table-column label="大小" width="126" prop="size" sortable="custom" align="right">
           <template #default="{ row }">
-            <span v-if="row.isdir === 0">{{ formatFileSize(row.size) }}</span>
-            <span v-else>-</span>
+            <span class="tabular-nums size-cell" v-if="row.isdir === 0">{{ formatFileSize(row.size) }}</span>
+            <span class="size-cell is-muted" v-else>—</span>
           </template>
         </el-table-column>
 
-        <el-table-column label="修改时间" width="180" prop="server_mtime" sortable="custom">
+        <el-table-column label="修改时间" width="176" prop="server_mtime" sortable="custom">
           <template #default="{ row }">
-            {{ formatTime(row.server_mtime) }}
+            <span class="tabular-nums time-cell">{{ formatTime(row.server_mtime) }}</span>
           </template>
         </el-table-column>
 
-        <el-table-column label="操作" width="280" fixed="right">
+        <el-table-column label="操作" width="210" fixed="right" align="right">
           <template #default="{ row }">
-            <!-- 分享按钮 -->
-            <el-button
-                type="info"
-                size="small"
-                @click.stop="handleSingleShare(row)"
-            >
-              分享
-            </el-button>
-            <!-- 文件下载按钮 -->
-            <el-button
-                v-if="row.isdir === 0"
-                type="primary"
-                size="small"
-                @click.stop="handleDownload(row)"
-            >
-              下载
-            </el-button>
-            <!-- 文件夹下载按钮 -->
-            <el-button
-                v-if="row.isdir === 1"
-                type="success"
-                size="small"
-                :loading="downloadingFolders.has(row.path)"
-                @click.stop="handleDownloadFolder(row)"
-            >
-              下载
-            </el-button>
-            <!-- 重命名按钮 -->
-            <el-button
-                type="warning"
-                size="small"
-                @click.stop="handleSingleRename(row)"
-            >
-              重命名
-            </el-button>
+            <div class="row-actions">
+              <!-- 文件下载按钮 -->
+              <el-button
+                  v-if="row.isdir === 0"
+                  type="primary"
+                  size="small"
+                  plain
+                  @click.stop="handleDownload(row)"
+              >
+                <el-icon><Download /></el-icon>
+                下载
+              </el-button>
+              <!-- 文件夹下载按钮 -->
+              <el-button
+                  v-if="row.isdir === 1"
+                  type="primary"
+                  size="small"
+                  plain
+                  :loading="downloadingFolders.has(row.path)"
+                  @click.stop="handleDownloadFolder(row)"
+              >
+                <el-icon><Download /></el-icon>
+                下载
+              </el-button>
+              <!-- 分享按钮 -->
+              <el-button
+                  link
+                  size="small"
+                  @click.stop="handleSingleShare(row)"
+              >
+                分享
+              </el-button>
+              <!-- 重命名按钮 -->
+              <el-button
+                  link
+                  size="small"
+                  @click.stop="handleSingleRename(row)"
+              >
+                重命名
+              </el-button>
+            </div>
           </template>
         </el-table-column>
       </el-table>
@@ -325,10 +337,14 @@
             @contextmenu.prevent="openContextMenu($event.clientX, $event.clientY, [item])"
         >
           <div class="file-card-main">
-            <el-icon :size="36" class="file-card-icon" :color="item.isdir === 1 ? '#e6a23c' : '#409eff'">
-              <Folder v-if="item.isdir === 1"/>
-              <Document v-else/>
-            </el-icon>
+            <span
+                class="file-icon-badge file-card-badge"
+                :style="getFileBadge(getDisplayName(item), item.isdir === 1).style"
+            >
+              <el-icon :size="19" class="file-card-icon">
+                <component :is="getFileBadge(getDisplayName(item), item.isdir === 1).icon" />
+              </el-icon>
+            </span>
             <div class="file-card-info">
               <div class="file-card-name" :title="(item.is_encrypted || item.is_encrypted_folder) ? `加密${item.isdir === 1 ? '文件夹' : '文件'}: ${item.server_filename}` : ''">
                 {{ getDisplayName(item) }}
@@ -336,27 +352,30 @@
                   加密
                 </el-tag>
               </div>
-              <div class="file-card-meta">
-                <span v-if="item.isdir === 0">{{ formatFileSize(item.size) }}</span>
-                <span v-else>文件夹</span>
-                <span class="meta-divider">·</span>
-                <span>{{ formatTime(item.server_mtime) }}</span>
+              <div class="file-card-meta tabular-nums">
+                <div class="meta-row">
+                  <span v-if="item.isdir === 0" class="meta-item">{{ formatFileSize(item.size) }}</span>
+                  <span v-else class="meta-item">文件夹</span>
+                  <span class="meta-item">{{ formatTime(item.server_mtime) }}</span>
+                </div>
               </div>
             </div>
           </div>
           <div class="file-card-action">
             <el-button
-                type="info"
                 size="small"
                 circle
+                title="分享"
                 @click.stop="handleSingleShare(item)"
             >
               <el-icon><Link /></el-icon>
             </el-button>
             <el-button
                 type="primary"
+                plain
                 size="small"
                 circle
+                title="下载"
                 :loading="item.isdir === 1 && downloadingFolders.has(item.path)"
                 @click.stop="item.isdir === 1 ? handleDownloadFolder(item) : handleDownload(item)"
             >
@@ -526,6 +545,7 @@
         </span>
       </template>
     </el-dialog>
+    </div>
   </div>
 </template>
 
@@ -587,6 +607,7 @@ import TransferDialog from '@/components/TransferDialog.vue'
 import ShareDialog from '@/components/ShareDialog.vue'
 import ShareDirectDownloadDialog from '@/components/ShareDirectDownloadDialog.vue'
 import type {FileEntry} from '@/api/filesystem'
+import {getFileBadge} from '@/utils/filePresentation'
 
 // 响应式检测
 const isMobile = useIsMobile()
@@ -2257,18 +2278,31 @@ export {Folder, Document, Refresh, HomeFilled, Upload, ArrowDown, FolderAdd, Dow
 .files-container {
   width: 100%;
   height: 100%;
+  padding: 16px 20px;
   display: flex;
   flex-direction: column;
-  background: white;
+  background: var(--app-bg);
+}
+
+.files-surface {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  background: var(--app-surface);
+  border: 1px solid var(--app-border);
+  border-radius: 14px;
+  box-shadow: var(--app-shadow-xs);
+  overflow: hidden;
 }
 
 .breadcrumb-bar {
   display: flex;
   justify-content: space-between;
   align-items: center;
-  padding: 16px 20px;
-  border-bottom: 1px solid #e0e0e0;
-  background: white;
+  padding: 14px 20px;
+  border-bottom: 1px solid var(--app-border-light);
+  background: var(--app-surface);
   gap: 12px;
   flex-wrap: wrap; // 路径与工具栏可分两行，路径再长也不会被按钮挤压
 
@@ -2279,6 +2313,7 @@ export {Folder, Document, Refresh, HomeFilled, Upload, ArrowDown, FolderAdd, Dow
     overflow: hidden;
     white-space: nowrap;
     text-overflow: ellipsis;
+    font-size: 13.5px;
   }
 
   // Element Plus 用 :last-child 结构伪类控制分隔符与当前层级样式，而路径栏的层级
@@ -2286,6 +2321,8 @@ export {Folder, Document, Refresh, HomeFilled, Upload, ArrowDown, FolderAdd, Dow
   // 表现为中间的 "/" 连同外边距一起消失（issue #149）。这里改用显式 is-last 类判断。
   :deep(.el-breadcrumb__item:not(.is-last) .el-breadcrumb__separator) {
     display: inline-block;
+    color: var(--app-text-faint);
+    margin: 0 5px;
   }
 
   :deep(.el-breadcrumb__item.is-last .el-breadcrumb__separator) {
@@ -2296,6 +2333,17 @@ export {Folder, Document, Refresh, HomeFilled, Upload, ArrowDown, FolderAdd, Dow
   .crumb-link {
     display: inline-flex;
     align-items: center;
+    gap: 5px;
+    padding: 4px 8px;
+    border-radius: 7px;
+    color: var(--app-text-secondary);
+    font-weight: 500;
+    transition: background-color 0.14s ease, color 0.14s ease;
+  }
+
+  :deep(.el-breadcrumb__item.is-last) .crumb-link {
+    color: var(--app-text);
+    font-weight: 600;
   }
 
   // 非当前层级的路径可点击跳转，给出手型指针与悬停高亮
@@ -2303,23 +2351,24 @@ export {Folder, Document, Refresh, HomeFilled, Upload, ArrowDown, FolderAdd, Dow
     cursor: pointer;
 
     &:hover {
-      color: var(--el-color-primary);
+      background: var(--app-surface-subtle);
+      color: var(--app-primary);
     }
   }
 
   .toolbar-buttons {
     display: flex;
     align-items: center;
-    gap: 12px;
+    gap: 8px;
     flex-shrink: 0;
-    flex-wrap: wrap;     // 按钮过多时换行到下一排，而不是横向溢出
+    flex-wrap: wrap;
     justify-content: flex-end;
   }
 
   .toolbar-buttons-mobile {
     display: flex;
     align-items: center;
-    gap: 8px;
+    gap: 6px;
     flex-shrink: 0;
   }
 }
@@ -2389,25 +2438,28 @@ export {Folder, Document, Refresh, HomeFilled, Upload, ArrowDown, FolderAdd, Dow
     border: none;
     box-shadow: none;
     background: transparent;
-    color: #606266;
+    color: var(--app-text-secondary);
     width: var(--toolbar-control-size);
     height: var(--toolbar-control-size);
     min-height: var(--toolbar-control-size);
     padding: 0;
+    cursor: pointer;
+    border-radius: 999px;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
     transition:
-        transform 0.22s ease,
-        color 0.22s ease,
-        background-color 0.22s ease,
-        opacity 0.22s ease;
+        transform 0.2s ease,
+        color 0.2s ease,
+        background-color 0.2s ease;
 
     &:hover {
-      transform: scale(1.02);
-      color: #409eff;
-      background: rgba(64, 158, 255, 0.06);
+      color: var(--app-primary);
+      background: var(--app-primary-soft);
     }
 
     &.is-active {
-      color: #409eff;
+      color: var(--app-primary);
       background: transparent;
     }
   }
@@ -2417,7 +2469,7 @@ export {Folder, Document, Refresh, HomeFilled, Upload, ArrowDown, FolderAdd, Dow
     .search-shell {
       width: var(--search-expand-width);
       background: rgba(255, 255, 255, 0.98);
-      box-shadow: 0 12px 28px rgba(15, 23, 42, 0.08);
+      box-shadow: var(--app-shadow-md);
     }
 
     .search-input-area {
@@ -2429,8 +2481,8 @@ export {Folder, Document, Refresh, HomeFilled, Upload, ArrowDown, FolderAdd, Dow
 }
 
 .search-wrapper.persistent {
-  width: clamp(190px, 20vw, 240px);
-  height: 36px;
+  width: clamp(188px, 18vw, 236px);
+  height: 34px;
 
   .search-shell.persistent {
     position: relative;
@@ -2438,13 +2490,19 @@ export {Folder, Document, Refresh, HomeFilled, Upload, ArrowDown, FolderAdd, Dow
     right: auto;
     transform: none;
     width: 100%;
-    height: 36px;
+    height: 34px;
     padding: 2px 8px 2px 4px;
-    gap: 4px;
-    border-radius: 999px;
-    background: #f7f8fb;
-    box-shadow: inset 0 0 0 1px rgba(148, 163, 184, 0.14);
+    gap: 2px;
+    border-radius: 9px;
+    background: var(--app-surface-muted);
+    box-shadow: inset 0 0 0 1px var(--app-border);
     overflow: visible;
+    transition: box-shadow 0.16s ease, background-color 0.16s ease;
+
+    &:focus-within {
+      background: var(--app-surface);
+      box-shadow: inset 0 0 0 1px var(--app-primary), 0 0 0 3px var(--app-primary-ring);
+    }
   }
 
   .search-input-area {
@@ -2459,32 +2517,30 @@ export {Folder, Document, Refresh, HomeFilled, Upload, ArrowDown, FolderAdd, Dow
     }
 
     :deep(.el-input__inner) {
-      color: #0f172a;
+      color: var(--app-text);
       font-weight: 500;
     }
   }
 
   .search-trigger.persistent {
-    width: 30px;
-    height: 30px;
-    min-height: 30px;
-    color: #94a3b8;
+    width: 28px;
+    height: 28px;
+    min-height: 28px;
+    border-radius: 7px;
+    color: var(--app-text-muted);
 
-    &:hover {
-      color: #409eff;
-      background: rgba(64, 158, 255, 0.08);
-    }
-
+    &:hover,
     &.is-active {
-      color: #409eff;
-      background: rgba(64, 158, 255, 0.08);
+      color: var(--app-primary);
+      background: var(--app-primary-soft);
     }
   }
 }
 
 .file-list {
   flex: 1;
-  padding: 20px;
+  min-height: 0;
+  padding: 0;
   overflow: auto;
 }
 
@@ -2494,60 +2550,83 @@ export {Folder, Document, Refresh, HomeFilled, Upload, ArrowDown, FolderAdd, Dow
   align-items: center;
   gap: 8px;
   padding: 16px;
-  color: #909399;
-  font-size: 14px;
+  color: var(--app-text-muted);
+  font-size: 13px;
 }
 
 .no-more {
   text-align: center;
   padding: 16px;
-  color: #c0c4cc;
-  font-size: 14px;
+  color: var(--app-text-faint);
+  font-size: 12.5px;
 }
 
 .file-name {
   display: flex;
   align-items: center;
-  gap: 8px;
+  gap: 11px;
   cursor: pointer;
+
+  .file-name-text {
+    font-weight: 500;
+    color: var(--app-text);
+    transition: color 0.14s ease;
+  }
 
   .file-icon {
     flex-shrink: 0;
   }
 
-  &:hover {
-    color: #409eff;
+  &:hover .file-name-text {
+    color: var(--app-primary);
   }
 
   .encrypted-tag {
-    margin-left: 4px;
+    margin-left: 2px;
     flex-shrink: 0;
   }
 }
 
+.size-cell {
+  font-size: 13px;
+  color: var(--app-text-secondary);
+
+  &.is-muted {
+    color: var(--app-text-faint);
+  }
+}
+
+.time-cell {
+  font-size: 12.5px;
+  color: var(--app-text-muted);
+}
+
+.row-actions {
+  display: inline-flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 4px;
+}
+
 :deep(.directory-row) {
   cursor: pointer;
-
-  &:hover {
-    background-color: #f5f7fa;
-  }
 }
 
 // 「定位到网盘」目标行：常亮浅底色 + 进入时闪烁两次
 @keyframes row-located-flash {
-  0%, 50%, 100% { background-color: #ecf5ff; }
-  25%, 75% { background-color: #c6e2ff; }
+  0%, 50%, 100% { background-color: #eff6ff; }
+  25%, 75% { background-color: #dbeafe; }
 }
 
 :deep(.el-table__row.row-located) > td.el-table__cell,
 .mobile-file-card.row-located {
-  background-color: #ecf5ff;
+  background-color: #eff6ff;
   animation: row-located-flash 1.6s ease-in-out;
 }
 
 :deep(.el-table__row) {
-  &:hover .file-name {
-    color: #409eff;
+  &:hover .file-name-text {
+    color: var(--app-primary);
   }
 }
 
@@ -2555,11 +2634,16 @@ export {Folder, Document, Refresh, HomeFilled, Upload, ArrowDown, FolderAdd, Dow
 // 移动端样式
 // =====================
 .is-mobile {
-  // 移动端高度适配（减去顶部栏60px和底部导航栏56px）
-  height: calc(100vh - 60px - 56px);
+  padding: 10px 12px;
+  // 移动端高度适配（减去顶部栏 56px 和底部导航栏 58px，与 MainLayout 保持一致）
+  height: calc(100vh - 56px - 58px);
+
+  .files-surface {
+    border-radius: 12px;
+  }
 
   .breadcrumb-bar {
-    padding: 12px 16px;
+    padding: 11px 14px;
     flex-wrap: wrap;
   }
 
@@ -2568,7 +2652,8 @@ export {Folder, Document, Refresh, HomeFilled, Upload, ArrowDown, FolderAdd, Dow
   }
 
   .file-list {
-    padding: 12px;
+    padding: 10px;
+    background: var(--app-bg);
   }
 }
 
@@ -2583,27 +2668,20 @@ export {Folder, Document, Refresh, HomeFilled, Upload, ArrowDown, FolderAdd, Dow
   display: flex;
   align-items: center;
   justify-content: space-between;
-  padding: 12px 16px;
-  background: #f9f9f9;
+  padding: 12px 14px;
+  background: var(--app-surface);
+  border: 1px solid var(--app-border);
   border-radius: 12px;
+  box-shadow: var(--app-shadow-xs);
   cursor: pointer;
-  transition: all 0.2s;
+  transition: background-color 0.15s ease, transform 0.15s ease, border-color 0.15s ease;
   // 长按唤起右键菜单时不触发文字选择 / iOS 系统长按菜单
   user-select: none;
   -webkit-touch-callout: none;
 
-  // 触摸反馈
   &:active {
-    background: #f0f0f0;
-    transform: scale(0.98);
-  }
-
-  &.is-folder {
-    background: #fffbf0;
-
-    &:active {
-      background: #fff3d9;
-    }
+    background: var(--app-surface-muted);
+    transform: scale(0.99);
   }
 
   .file-card-main {
@@ -2614,8 +2692,10 @@ export {Folder, Document, Refresh, HomeFilled, Upload, ArrowDown, FolderAdd, Dow
     min-width: 0;
   }
 
-  .file-card-icon {
-    flex-shrink: 0;
+  .file-card-badge {
+    width: 38px;
+    height: 38px;
+    border-radius: 10px;
   }
 
   .file-card-info {
@@ -2624,13 +2704,13 @@ export {Folder, Document, Refresh, HomeFilled, Upload, ArrowDown, FolderAdd, Dow
   }
 
   .file-card-name {
-    font-size: 15px;
-    font-weight: 500;
-    color: #333;
+    font-size: 14.5px;
+    font-weight: 600;
+    color: var(--app-text);
     white-space: nowrap;
     overflow: hidden;
     text-overflow: ellipsis;
-    margin-bottom: 4px;
+    margin-bottom: 3px;
     display: flex;
     align-items: center;
     gap: 4px;
@@ -2640,27 +2720,40 @@ export {Folder, Document, Refresh, HomeFilled, Upload, ArrowDown, FolderAdd, Dow
     }
   }
 
+  // 分隔点写在每项的 ::before 里，整行左移一个分隔点宽度并裁掉溢出：
+  // 行首（含窄屏换行后的新行行首）的分隔点落在裁剪区外，不会出现悬空的"·"
   .file-card-meta {
     font-size: 12px;
-    color: #909399;
-    display: flex;
-    align-items: center;
-    gap: 4px;
+    color: var(--app-text-muted);
+    overflow: hidden;
 
-    .meta-divider {
-      color: #dcdfe6;
+    .meta-row {
+      display: flex;
+      flex-wrap: wrap;
+      margin-left: -13px;
+    }
+
+    .meta-item {
+      white-space: nowrap;
+
+      &::before {
+        content: '·';
+        display: inline-block;
+        width: 13px;
+        text-align: center;
+        color: var(--app-text-faint);
+      }
     }
   }
 
   .file-card-action {
     flex-shrink: 0;
-    margin-left: 12px;
+    margin-left: 10px;
     display: flex;
-    gap: 8px;
+    gap: 6px;
   }
 }
 
-// 移动端对话框适配
 @media (max-width: 767px) {
   :deep(.el-dialog) {
     width: 92% !important;

@@ -1,11 +1,12 @@
 <template>
   <div class="files-container" :class="{ 'is-mobile': isMobile }">
+    <div class="files-surface">
     <!-- 面包屑导航 -->
     <div class="breadcrumb-bar">
       <el-breadcrumb separator="/">
         <el-breadcrumb-item :class="{ 'is-last': pathParts.length === 0 }">
           <span class="crumb-link" @click="navigateToDir('')">
-            <el-icon>
+            <el-icon :size="14">
               <HomeFilled/>
             </el-icon>
             <span v-if="!isMobile">下载目录</span>
@@ -25,13 +26,14 @@
         <el-button
             v-if="selectedFiles.length > 0"
             type="danger"
+            plain
             :loading="batchDeleting"
             @click="handleBatchDelete"
         >
           <el-icon><Delete /></el-icon>
           删除 ({{ selectedFiles.length }})
         </el-button>
-        <el-button type="primary" @click="refreshFileList">
+        <el-button @click="refreshFileList">
           <el-icon><Refresh /></el-icon>
           刷新
         </el-button>
@@ -42,13 +44,14 @@
         <el-button
             v-if="selectedFiles.length > 0"
             type="danger"
+            plain
             circle
             :loading="batchDeleting"
             @click="handleBatchDelete"
         >
           <el-icon><Delete /></el-icon>
         </el-button>
-        <el-button type="primary" circle @click="refreshFileList">
+        <el-button circle @click="refreshFileList">
           <el-icon><Refresh /></el-icon>
         </el-button>
       </div>
@@ -68,29 +71,33 @@
           :default-sort="{ prop: 'name', order: 'ascending' }"
           :row-class-name="getRowClassName"
       >
-        <el-table-column type="selection" width="55" />
-        <el-table-column label="文件名" min-width="400" prop="name" sortable="custom">
+        <el-table-column type="selection" width="48" />
+        <el-table-column label="文件名" min-width="380" prop="name" sortable="custom">
           <template #default="{ row }">
             <div class="file-name">
-              <el-icon :size="20" class="file-icon">
-                <Folder v-if="row.entryType === 'directory'"/>
-                <Document v-else/>
-              </el-icon>
-              <span>{{ row.name }}</span>
+              <span
+                  class="file-icon-badge"
+                  :style="getFileBadge(row.name, row.entryType === 'directory').style"
+              >
+                <el-icon :size="17" class="file-icon">
+                  <component :is="getFileBadge(row.name, row.entryType === 'directory').icon" />
+                </el-icon>
+              </span>
+              <span class="file-name-text">{{ row.name }}</span>
             </div>
           </template>
         </el-table-column>
 
-        <el-table-column label="大小" width="120" prop="size" sortable="custom">
+        <el-table-column label="大小" width="126" prop="size" sortable="custom" align="right">
           <template #default="{ row }">
-            <span v-if="row.entryType === 'file'">{{ formatFileSize(row.size) }}</span>
-            <span v-else>-</span>
+            <span class="tabular-nums size-cell" v-if="row.entryType === 'file'">{{ formatFileSize(row.size) }}</span>
+            <span class="size-cell is-muted" v-else>—</span>
           </template>
         </el-table-column>
 
-        <el-table-column label="修改时间" width="180" prop="updatedAt" sortable="custom">
+        <el-table-column label="修改时间" width="176" prop="updatedAt" sortable="custom">
           <template #default="{ row }">
-            {{ formatTime(row.updatedAt) }}
+            <span class="tabular-nums time-cell">{{ formatTime(row.updatedAt) }}</span>
           </template>
         </el-table-column>
       </el-table>
@@ -105,17 +112,22 @@
             @click="handleRowClick(item)"
         >
           <div class="file-card-main">
-            <el-icon :size="36" class="file-card-icon" :color="item.entryType === 'directory' ? '#e6a23c' : '#409eff'">
-              <Folder v-if="item.entryType === 'directory'"/>
-              <Document v-else/>
-            </el-icon>
+            <span
+                class="file-icon-badge file-card-badge"
+                :style="getFileBadge(item.name, item.entryType === 'directory').style"
+            >
+              <el-icon :size="19" class="file-card-icon">
+                <component :is="getFileBadge(item.name, item.entryType === 'directory').icon" />
+              </el-icon>
+            </span>
             <div class="file-card-info">
               <div class="file-card-name">{{ item.name }}</div>
-              <div class="file-card-meta">
-                <span v-if="item.entryType === 'file'">{{ formatFileSize(item.size) }}</span>
-                <span v-else>文件夹</span>
-                <span class="meta-divider">·</span>
-                <span>{{ formatTime(item.updatedAt) }}</span>
+              <div class="file-card-meta tabular-nums">
+                <div class="meta-row">
+                  <span v-if="item.entryType === 'file'" class="meta-item">{{ formatFileSize(item.size) }}</span>
+                  <span v-else class="meta-item">文件夹</span>
+                  <span class="meta-item">{{ formatTime(item.updatedAt) }}</span>
+                </div>
               </div>
             </div>
           </div>
@@ -134,6 +146,7 @@
       <!-- 空状态 -->
       <el-empty v-if="!loading && fileList.length === 0" description="当前目录为空"/>
     </div>
+    </div>
   </div>
 </template>
 
@@ -143,6 +156,7 @@ import { ElMessage, ElMessageBox } from 'element-plus'
 import { listLocalFiles, deleteLocalFiles, type FileEntry, type SortField, type SortOrder } from '@/api/localFiles'
 import { formatFileSize, formatTime } from '@/api/filesystem'
 import { useIsMobile } from '@/utils/responsive'
+import { getFileBadge } from '@/utils/filePresentation'
 
 const isMobile = useIsMobile()
 
@@ -314,23 +328,38 @@ export { Folder, Document, Refresh, HomeFilled, Loading, Delete } from '@element
 .files-container {
   width: 100%;
   height: 100%;
+  padding: 16px 20px;
   display: flex;
   flex-direction: column;
-  background: white;
+  background: var(--app-bg);
+}
+
+.files-surface {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  background: var(--app-surface);
+  border: 1px solid var(--app-border);
+  border-radius: 14px;
+  box-shadow: var(--app-shadow-xs);
+  overflow: hidden;
 }
 
 .breadcrumb-bar {
   display: flex;
   justify-content: space-between;
   align-items: center;
-  padding: 16px 20px;
-  border-bottom: 1px solid #e0e0e0;
-  background: white;
+  padding: 14px 20px;
+  border-bottom: 1px solid var(--app-border-light);
+  background: var(--app-surface);
   gap: 12px;
 
-  // 同 FilesView：不依赖 :last-child 结构伪类，避免层级增删后分隔符残留 display:none
+  // 同 FilesView：不依赖 :last-child 结构伪类，避免层级增删后分隔符残留 display:none（issue #149）
   :deep(.el-breadcrumb__item:not(.is-last) .el-breadcrumb__separator) {
     display: inline-block;
+    color: var(--app-text-faint);
+    margin: 0 5px;
   }
 
   :deep(.el-breadcrumb__item.is-last .el-breadcrumb__separator) {
@@ -341,6 +370,17 @@ export { Folder, Document, Refresh, HomeFilled, Loading, Delete } from '@element
   .crumb-link {
     display: inline-flex;
     align-items: center;
+    gap: 5px;
+    padding: 4px 8px;
+    border-radius: 7px;
+    color: var(--app-text-secondary);
+    font-weight: 500;
+    transition: background-color 0.14s ease, color 0.14s ease;
+  }
+
+  :deep(.el-breadcrumb__item.is-last) .crumb-link {
+    color: var(--app-text);
+    font-weight: 600;
   }
 
   // 非当前层级的路径可点击跳转，给出手型指针与悬停高亮
@@ -348,26 +388,28 @@ export { Folder, Document, Refresh, HomeFilled, Loading, Delete } from '@element
     cursor: pointer;
 
     &:hover {
-      color: var(--el-color-primary);
+      background: var(--app-surface-subtle);
+      color: var(--app-primary);
     }
   }
 
   .toolbar-buttons {
     display: flex;
-    gap: 12px;
+    gap: 8px;
     flex-shrink: 0;
   }
 
   .toolbar-buttons-mobile {
     display: flex;
-    gap: 8px;
+    gap: 6px;
     flex-shrink: 0;
   }
 }
 
 .file-list {
   flex: 1;
-  padding: 20px;
+  min-height: 0;
+  padding: 0;
   overflow: auto;
 }
 
@@ -377,56 +419,78 @@ export { Folder, Document, Refresh, HomeFilled, Loading, Delete } from '@element
   align-items: center;
   gap: 8px;
   padding: 16px;
-  color: #909399;
-  font-size: 14px;
+  color: var(--app-text-muted);
+  font-size: 13px;
 }
 
 .no-more {
   text-align: center;
   padding: 16px;
-  color: #c0c4cc;
-  font-size: 14px;
+  color: var(--app-text-faint);
+  font-size: 12.5px;
 }
 
 .file-name {
   display: flex;
   align-items: center;
-  gap: 8px;
+  gap: 11px;
   cursor: pointer;
+
+  .file-name-text {
+    font-weight: 500;
+    color: var(--app-text);
+    transition: color 0.14s ease;
+  }
 
   .file-icon {
     flex-shrink: 0;
   }
 
-  &:hover {
-    color: #409eff;
+  &:hover .file-name-text {
+    color: var(--app-primary);
   }
+}
+
+.size-cell {
+  font-size: 13px;
+  color: var(--app-text-secondary);
+
+  &.is-muted {
+    color: var(--app-text-faint);
+  }
+}
+
+.time-cell {
+  font-size: 12.5px;
+  color: var(--app-text-muted);
 }
 
 :deep(.directory-row) {
   cursor: pointer;
-
-  &:hover {
-    background-color: #f5f7fa;
-  }
 }
 
 :deep(.el-table__row) {
-  &:hover .file-name {
-    color: #409eff;
+  &:hover .file-name-text {
+    color: var(--app-primary);
   }
 }
 
 .is-mobile {
-  height: calc(100vh - 60px - 56px);
+  padding: 10px 12px;
+  height: calc(100vh - 56px - 58px);
+
+  .files-surface {
+    border-radius: 12px;
+  }
 
   .breadcrumb-bar {
-    padding: 12px 16px;
+    padding: 11px 14px;
     flex-wrap: wrap;
   }
 
   .file-list {
-    padding: 12px;
+    padding: 10px;
+    background: var(--app-bg);
   }
 }
 
@@ -440,23 +504,17 @@ export { Folder, Document, Refresh, HomeFilled, Loading, Delete } from '@element
   display: flex;
   align-items: center;
   justify-content: space-between;
-  padding: 12px 16px;
-  background: #f9f9f9;
+  padding: 12px 14px;
+  background: var(--app-surface);
+  border: 1px solid var(--app-border);
   border-radius: 12px;
+  box-shadow: var(--app-shadow-xs);
   cursor: pointer;
-  transition: all 0.2s;
+  transition: background-color 0.15s ease, transform 0.15s ease;
 
   &:active {
-    background: #f0f0f0;
-    transform: scale(0.98);
-  }
-
-  &.is-folder {
-    background: #fffbf0;
-
-    &:active {
-      background: #fff3d9;
-    }
+    background: var(--app-surface-muted);
+    transform: scale(0.99);
   }
 
   .file-card-main {
@@ -467,8 +525,10 @@ export { Folder, Document, Refresh, HomeFilled, Loading, Delete } from '@element
     min-width: 0;
   }
 
-  .file-card-icon {
-    flex-shrink: 0;
+  .file-card-badge {
+    width: 38px;
+    height: 38px;
+    border-radius: 10px;
   }
 
   .file-card-info {
@@ -477,24 +537,38 @@ export { Folder, Document, Refresh, HomeFilled, Loading, Delete } from '@element
   }
 
   .file-card-name {
-    font-size: 15px;
-    font-weight: 500;
-    color: #333;
+    font-size: 14.5px;
+    font-weight: 600;
+    color: var(--app-text);
     white-space: nowrap;
     overflow: hidden;
     text-overflow: ellipsis;
-    margin-bottom: 4px;
+    margin-bottom: 3px;
   }
 
+  // 分隔点写在每项的 ::before 里，整行左移一个分隔点宽度并裁掉溢出：
+  // 行首（含窄屏换行后的新行行首）的分隔点落在裁剪区外，不会出现悬空的"·"
   .file-card-meta {
     font-size: 12px;
-    color: #909399;
-    display: flex;
-    align-items: center;
-    gap: 4px;
+    color: var(--app-text-muted);
+    overflow: hidden;
 
-    .meta-divider {
-      color: #dcdfe6;
+    .meta-row {
+      display: flex;
+      flex-wrap: wrap;
+      margin-left: -13px;
+    }
+
+    .meta-item {
+      white-space: nowrap;
+
+      &::before {
+        content: '·';
+        display: inline-block;
+        width: 13px;
+        text-align: center;
+        color: var(--app-text-faint);
+      }
     }
   }
 }

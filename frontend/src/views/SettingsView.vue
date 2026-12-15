@@ -1,9 +1,11 @@
 <template>
   <div class="settings-container" :class="{ 'is-mobile': isMobile }">
     <el-container>
-      <!-- 顶部标题 -->
-      <el-header height="60px" class="header">
-        <h2 v-if="!isMobile">系统设置</h2>
+      <!-- 顶部操作栏 -->
+      <el-header height="54px" class="header">
+        <div class="header-hint" v-if="!isMobile">
+          修改配置后点击右侧「保存设置」即时生效
+        </div>
         <div class="header-actions">
           <template v-if="!isMobile">
             <el-button @click="handleReset" :loading="resetting">
@@ -1905,7 +1907,7 @@ onUnmounted(() => {
 .settings-container {
   width: 100%;
   height: 100%;
-  background: #f5f5f5;
+  background: var(--app-bg);
 }
 
 .el-container {
@@ -1916,19 +1918,19 @@ onUnmounted(() => {
   display: flex;
   justify-content: space-between;
   align-items: center;
-  background: white;
-  border-bottom: 1px solid #e0e0e0;
-  padding: 0 20px;
+  background: var(--app-surface);
+  border-bottom: 1px solid var(--app-border);
+  padding: 0 24px;
 
-  h2 {
-    margin: 0;
-    font-size: 20px;
-    color: #333;
+  .header-hint {
+    font-size: 13px;
+    color: var(--app-text-muted);
   }
 
   .header-actions {
     display: flex;
-    gap: 10px;
+    gap: 8px;
+    margin-left: auto;
   }
 }
 
@@ -1943,11 +1945,11 @@ onUnmounted(() => {
 }
 
 .settings-nav {
-  width: 120px;
-  min-width: 120px;
-  background: white;
-  border-right: 1px solid #e8e8e8;
-  padding: 16px 0;
+  width: 176px;
+  min-width: 176px;
+  background: var(--app-surface);
+  border-right: 1px solid var(--app-border);
+  padding: 14px 10px;
   overflow-y: auto;
   position: sticky;
   top: 0;
@@ -1956,35 +1958,38 @@ onUnmounted(() => {
     list-style: none;
     margin: 0;
     padding: 0;
+    display: flex;
+    flex-direction: column;
+    gap: 3px;
   }
 
   li {
     display: flex;
     align-items: center;
-    gap: 8px;
-    padding: 10px 16px;
+    gap: 9px;
+    padding: 9px 12px;
+    border-radius: 9px;
     cursor: pointer;
     font-size: 13px;
-    color: #666;
-    transition: all 0.2s;
-    border-left: 3px solid transparent;
+    font-weight: 500;
+    color: var(--app-text-secondary);
+    transition: background-color 0.15s ease, color 0.15s ease;
 
     &:hover {
-      color: #333;
-      background: #f5f7fa;
+      color: var(--app-text);
+      background: var(--app-surface-muted);
     }
 
     &.active {
-      color: #409eff;
+      color: var(--app-primary);
       font-weight: 600;
-      background: #ecf5ff;
-      border-left-color: #409eff;
+      background: var(--app-primary-soft);
     }
   }
 
   .nav-dot {
-    width: 6px;
-    height: 6px;
+    width: 7px;
+    height: 7px;
     border-radius: 50%;
     flex-shrink: 0;
   }
@@ -1999,36 +2004,42 @@ onUnmounted(() => {
 .settings-content {
   flex: 1;
   overflow-y: auto;
-  // 仅纵向滚动：设置项应换行而非横向滚动；否则 overflow-x 会随 overflow-y 计算为 auto，
-  // 子项略超宽时出现的横向滚动条会盖住底部卡片的下边框（滑到底时尤为明显）。
   overflow-x: hidden;
-  padding: 20px;
+  padding: 20px 28px 36px;
   scroll-behavior: smooth;
+
+  :deep(.el-form) {
+    max-width: 920px;
+  }
 }
 
 .setting-card {
-  margin-bottom: 20px;
+  margin-bottom: 18px;
 
   .card-header {
     display: flex;
     align-items: center;
-    gap: 8px;
-    font-size: 16px;
+    gap: 9px;
+    font-size: 15px;
     font-weight: 600;
-    color: #333;
+    color: var(--app-text);
   }
 }
 
 .form-tip {
-  margin-top: 4px;
+  margin-top: 5px;
   font-size: 12px;
-  color: #999;
-  line-height: 1.5;
+  color: var(--app-text-muted);
+  line-height: 1.55;
 
   code {
-    padding: 0 4px;
-    background: var(--el-fill-color-light);
-    border-radius: 3px;
+    padding: 1px 5px;
+    background: var(--app-surface-subtle);
+    border: 1px solid var(--app-border-light);
+    color: var(--app-text-secondary);
+    border-radius: 4px;
+    font-family: var(--app-font-mono);
+    font-size: 11.5px;
   }
 }
 

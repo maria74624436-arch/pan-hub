@@ -129,13 +129,14 @@ onUnmounted(() => {
   align-items: center;
   justify-content: center;
   gap: 8px;
-  padding: 6px 16px;
-  background-color: #fff7e6;
-  border-bottom: 1px solid #ffd591;
-  color: #d46b08;
+  padding: 7px 16px;
+  background-color: rgba(255, 251, 235, 0.96);
+  backdrop-filter: blur(8px);
+  border-bottom: 1px solid #fde68a;
+  color: #b45309;
   font-size: 13px;
   line-height: 1.4;
-  box-shadow: 0 1px 4px rgba(0, 0, 0, 0.04);
+  box-shadow: 0 2px 8px rgba(15, 23, 42, 0.06);
 }
 
 .readonly-banner__icon {

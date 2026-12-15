@@ -896,8 +896,7 @@ watch(hasActiveTask, () => {
     <!-- 顶部工具栏 -->
     <div class="toolbar">
       <div class="header-left">
-        <h2 v-if="!isMobile">自动备份</h2>
-        <el-tag v-if="managerStatus" :type="managerStatus.active_task_count > 0 ? 'success' : 'info'" size="large">
+        <el-tag v-if="managerStatus" :type="managerStatus.active_task_count > 0 ? 'success' : 'info'" effect="light" size="default" class="tabular-nums">
           {{ managerStatus.active_task_count }} 个任务进行中
         </el-tag>
         <!-- 多账号过滤器 -->
@@ -905,7 +904,7 @@ watch(hasActiveTask, () => {
             v-if="authStore.hasMultipleAccounts"
             v-model="ownerFilter"
             :counts="ownerFilterCounts"
-            size="large"
+            size="default"
             class="account-filter-slot"
         />
       </div>
@@ -1375,69 +1374,70 @@ watch(hasActiveTask, () => {
   height: 100%;
   display: flex;
   flex-direction: column;
-  background: #f5f5f5;
+  background: var(--app-bg);
 }
 
 .toolbar {
   display: flex;
   justify-content: space-between;
   align-items: center;
-  background: white;
-  border-bottom: 1px solid #e0e0e0;
-  padding: 16px 20px;
+  background: var(--app-surface);
+  border-bottom: 1px solid var(--app-border);
+  padding: 12px 24px;
+  gap: 12px;
+  flex-wrap: wrap;
 
   .header-left {
     display: flex;
     align-items: center;
-    gap: 20px;
-
-    h2 {
-      margin: 0;
-      font-size: 18px;
-      color: #333;
-    }
+    gap: 12px;
+    flex-wrap: wrap;
   }
 
   .header-right {
     display: flex;
-    gap: 10px;
+    gap: 8px;
   }
 }
 
 .error-alert {
-  margin: 16px 20px 0;
+  margin: 16px 24px 0;
 }
 
 .stats-grid {
   display: grid;
   grid-template-columns: repeat(4, 1fr);
-  gap: 16px;
-  padding: 16px 20px;
+  gap: 14px;
+  padding: 16px 24px;
 
   .stat-card {
-    background: white;
-    border-radius: 8px;
-    padding: 16px;
-    text-align: center;
-    box-shadow: 0 1px 3px rgba(0, 0, 0, 0.1);
+    background: var(--app-surface);
+    border: 1px solid var(--app-border);
+    border-radius: 12px;
+    padding: 14px 18px;
+    text-align: left;
+    box-shadow: var(--app-shadow-xs);
 
     .stat-label {
       font-size: 12px;
-      color: #909399;
-      margin-bottom: 8px;
+      font-weight: 500;
+      color: var(--app-text-muted);
+      margin-bottom: 6px;
     }
 
     .stat-value {
-      font-size: 24px;
-      font-weight: 600;
-      color: #303133;
+      font-size: 22px;
+      font-weight: 700;
+      letter-spacing: -0.02em;
+      font-variant-numeric: tabular-nums;
+      color: var(--app-text);
 
       &.success {
-        color: #67c23a;
+        color: var(--app-success-strong);
       }
 
       &.primary {
-        color: #409eff;
+        color: var(--app-primary);
       }
     }
   }
@@ -1452,33 +1452,29 @@ watch(hasActiveTask, () => {
 
 .config-container {
   flex: 1;
-  padding: 0 20px 20px;
+  padding: 0 24px 20px;
   overflow: auto;
 }
 
 .config-list {
   display: flex;
   flex-direction: column;
-  gap: 16px;
+  gap: 12px;
 }
 
 .config-card {
-  transition: all 0.3s;
+  transition: border-color 0.18s ease, box-shadow 0.18s ease;
 
   &.is-upload {
-    border-left: 4px solid #409eff;
+    border-left: 3px solid var(--app-primary) !important;
   }
 
   &.is-sync {
-    border-left: 4px solid #e6a23c;
+    border-left: 3px solid var(--app-warning) !important;
   }
 
   &:not(.is-upload):not(.is-sync) {
-    border-left: 4px solid #67c23a;
-  }
-
-  &:hover {
-    transform: translateY(-2px);
+    border-left: 3px solid var(--app-success) !important;
   }
 }
 
@@ -1497,51 +1493,52 @@ watch(hasActiveTask, () => {
 .config-title {
   display: flex;
   align-items: center;
-  gap: 10px;
-  margin-bottom: 8px;
+  gap: 8px;
+  margin-bottom: 6px;
   flex-wrap: wrap;
 
   .direction-icon {
     flex-shrink: 0;
-    color: #409eff;
+    color: var(--app-primary);
   }
 
   .config-name {
-    font-size: 16px;
-    font-weight: 500;
-    color: #333;
+    font-size: 15px;
+    font-weight: 600;
+    color: var(--app-text);
   }
 }
 
 .config-path {
   font-size: 12px;
-  color: #999;
+  color: var(--app-text-muted);
   word-break: break-all;
 }
 
 .config-actions {
   display: flex;
-  gap: 8px;
+  gap: 6px;
   flex-shrink: 0;
   flex-wrap: wrap;
 }
 
-// 活跃任务容器样式
 .active-task-container {
-  margin-top: 16px;
-  padding-top: 16px;
-  border-top: 1px solid #ebeef5;
+  margin-top: 14px;
+  padding-top: 14px;
+  border-top: 1px solid var(--app-border-light);
 }
 
 .active-task-card {
-  background: #f5f7fa;
-  border-radius: 8px;
+  background: var(--app-surface-muted);
+  border: 1px solid var(--app-border-light);
+  border-radius: 10px;
   overflow: hidden;
   cursor: pointer;
-  transition: all 0.2s;
+  transition: background-color 0.15s ease, border-color 0.15s ease;
 
   &:hover {
-    background: #ecf5ff;
+    background: var(--app-primary-soft);
+    border-color: #dbeafe;
   }
 }
 

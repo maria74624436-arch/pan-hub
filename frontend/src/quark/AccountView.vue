@@ -289,7 +289,7 @@ import {
 } from './account'
 import { formatFileSize } from '@/api/utils'
 import { pauseAllDownloads } from './api'
-import { formatStoragePercent } from './filePresentation'
+import { formatStoragePercent } from '@/utils/filePresentation'
 import SmsLogin from './SmsLogin.vue'
 import AccountAvatar from './AccountAvatar.vue'
 

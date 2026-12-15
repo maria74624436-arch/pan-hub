@@ -3,8 +3,7 @@
     <!-- 顶部工具栏 -->
     <div class="toolbar">
       <div class="header-left">
-        <h2 v-if="!isMobile">离线下载</h2>
-        <el-tag :type="activeCountType" size="large">
+        <el-tag :type="activeCountType" effect="light" size="default" class="tabular-nums">
           {{ activeCount }} 个任务进行中
         </el-tag>
         <!-- 离线下载是百度云端实时数据，仅显示活跃账号；切换账号通过右上角 AccountSwitcher 触发刷新 -->
@@ -56,11 +55,11 @@
         <el-table-column label="创建时间" width="180">
           <template #default="{ row }">{{ formatTimestamp(row.create_time) }}</template>
         </el-table-column>
-        <el-table-column label="操作" width="200" fixed="right">
+        <el-table-column label="操作" width="200" fixed="right" align="right">
           <template #default="{ row }">
             <el-button size="small" type="primary" plain @click="handleShowDetail(row)">详情</el-button>
-            <el-button v-if="row.status === 1" size="small" @click="handleCancel(row)">取消</el-button>
-            <el-button size="small" type="danger" @click="handleDelete(row)">删除</el-button>
+            <el-button v-if="row.status === 1" size="small" link @click="handleCancel(row)">取消</el-button>
+            <el-button size="small" type="danger" link @click="handleDelete(row)">删除</el-button>
           </template>
         </el-table-column>
       </el-table>
@@ -916,32 +915,23 @@ onUnmounted(() => {
   height: 100%;
   display: flex;
   flex-direction: column;
-  padding: 20px;
-  background: #f5f5f5;
+  background: var(--app-bg);
   overflow: hidden;
-
-  &.is-mobile {
-    padding: 12px;
-  }
 }
 
 .toolbar {
   display: flex;
   justify-content: space-between;
   align-items: center;
-  margin-bottom: 16px;
+  padding: 12px 24px;
+  background: var(--app-surface);
+  border-bottom: 1px solid var(--app-border);
   flex-shrink: 0;
 
   .header-left {
     display: flex;
     align-items: center;
-    gap: 16px;
-
-    h2 {
-      margin: 0;
-      font-size: 20px;
-      color: #333;
-    }
+    gap: 12px;
   }
 
   .header-right {
@@ -952,9 +942,11 @@ onUnmounted(() => {
 
 .task-container {
   flex: 1;
-  background: white;
-  border-radius: 8px;
-  padding: 16px;
+  margin: 16px 24px 20px;
+  background: var(--app-surface);
+  border: 1px solid var(--app-border);
+  border-radius: 14px;
+  box-shadow: var(--app-shadow-xs);
   overflow: auto;
 }
 
@@ -1109,8 +1101,8 @@ onUnmounted(() => {
   overflow-y: auto;
   display: flex;
   flex-direction: column;
-  gap: 12px;
-  padding-bottom: 16px;
+  gap: 10px;
+  padding: 12px 14px 16px;
 
   // 隐藏滚动条但保留滚动功能
   -ms-overflow-style: none;
@@ -1122,12 +1114,12 @@ onUnmounted(() => {
 }
 
 .task-card {
-  background: white;
+  background: var(--app-surface);
   border-radius: 12px;
-  padding: 16px;
-  box-shadow: 0 2px 12px rgba(0, 0, 0, 0.08);
-  transition: all 0.2s ease;
-  border: 1px solid transparent;
+  padding: 14px 16px;
+  box-shadow: var(--app-shadow-xs);
+  transition: border-color 0.16s ease, transform 0.15s ease;
+  border: 1px solid var(--app-border);
 
   &:active {
     transform: scale(0.98);
@@ -1274,192 +1266,10 @@ onUnmounted(() => {
   display: block;
 }
 
-// =====================
-// 对话框样式优化
-// =====================
-
-// 对话框基础样式
-:deep(.el-dialog) {
-  border-radius: 12px;
-  overflow: hidden;
-  box-shadow: 0 8px 32px rgba(0, 0, 0, 0.12);
-
-  // 对话框头部
-  .el-dialog__header {
-    background: linear-gradient(135deg, #f8f9fa 0%, #ffffff 100%);
-    border-bottom: 1px solid #ebeef5;
-    padding: 18px 24px;
-    margin-right: 0;
-
-    .el-dialog__title {
-      font-size: 17px;
-      font-weight: 600;
-      color: #303133;
-      letter-spacing: 0.3px;
-    }
-
-    .el-dialog__headerbtn {
-      top: 18px;
-      right: 20px;
-      width: 28px;
-      height: 28px;
-
-      .el-dialog__close {
-        font-size: 16px;
-        color: #909399;
-        transition: all 0.2s ease;
-
-        &:hover {
-          color: #409eff;
-          transform: rotate(90deg);
-        }
-      }
-    }
-  }
-
-  // 对话框内容区
-  .el-dialog__body {
-    padding: 24px;
-    background: #ffffff;
-  }
-
-  // 对话框底部
-  .el-dialog__footer {
-    background: #fafafa;
-    border-top: 1px solid #ebeef5;
-    padding: 14px 24px;
-  }
-}
-
-// 表单项样式
-:deep(.el-form-item) {
-  margin-bottom: 22px;
-
-  &:last-child {
-    margin-bottom: 0;
-  }
-
-  .el-form-item__label {
-    font-weight: 500;
-    color: #606266;
-    font-size: 14px;
-
-    &::before {
-      color: #f56c6c;
-    }
-  }
-
-  .el-form-item__content {
-    line-height: 1.5;
-  }
-}
-
-// 输入框样式
-:deep(.el-input) {
-  .el-input__wrapper {
-    border-radius: 6px;
-    transition: all 0.2s ease;
-    box-shadow: 0 0 0 1px #dcdfe6 inset;
-
-    &:hover {
-      box-shadow: 0 0 0 1px #c0c4cc inset;
-    }
-
-    &.is-focus {
-      box-shadow: 0 0 0 1px #409eff inset;
-    }
-  }
-
-  .el-input__inner {
-    font-size: 14px;
-    color: #303133;
-
-    &::placeholder {
-      color: #c0c4cc;
-    }
-  }
-}
-
-// 文本域样式
-:deep(.el-textarea) {
-  .el-textarea__inner {
-    font-family: inherit;
-    font-size: 14px;
-    line-height: 1.6;
-    border-radius: 6px;
-    padding: 10px 12px;
-    transition: all 0.2s ease;
-
-    &::placeholder {
-      color: #c0c4cc;
-    }
-
-    &:hover {
-      border-color: #c0c4cc;
-    }
-
-    &:focus {
-      border-color: #409eff;
-      box-shadow: 0 0 0 2px rgba(64, 158, 255, 0.1);
-    }
-  }
-}
-
-// 开关组件样式
-:deep(.el-switch) {
-  --el-switch-on-color: #409eff;
-  --el-switch-off-color: #dcdfe6;
-
-  .el-switch__core {
-    border-radius: 12px;
-    transition: all 0.2s ease;
-  }
-}
-
-// 复选框样式
-:deep(.el-checkbox) {
-  .el-checkbox__label {
-    font-size: 13px;
-    color: #606266;
-  }
-
-  .el-checkbox__input.is-checked + .el-checkbox__label {
-    color: #409eff;
-  }
-}
-
-// 对话框底部按钮样式
 .dialog-footer {
   display: flex;
   justify-content: flex-end;
-  gap: 12px;
-
-  .el-button {
-    min-width: 80px;
-    border-radius: 6px;
-    font-weight: 500;
-    transition: all 0.2s ease;
-
-    &--primary {
-      box-shadow: 0 2px 8px rgba(64, 158, 255, 0.3);
-
-      &:hover {
-        box-shadow: 0 4px 12px rgba(64, 158, 255, 0.4);
-        transform: translateY(-1px);
-      }
-
-      &:active {
-        transform: translateY(0);
-      }
-    }
-
-    &--default {
-      &:hover {
-        border-color: #409eff;
-        color: #409eff;
-      }
-    }
-  }
+  gap: 10px;
 }
 
 // =====================
@@ -1467,6 +1277,7 @@ onUnmounted(() => {
 // =====================
 @media (max-width: 767px) {
   .toolbar {
+    padding: 12px 16px; // 与 DownloadsView 等移动端工具栏一致
     flex-wrap: wrap;
     gap: 12px;
 

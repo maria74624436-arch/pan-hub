@@ -286,7 +286,7 @@ import {
   type VerificationView,
 } from './api'
 import { formatFileSize, formatSpeed } from '@/api/utils'
-import { getFileVisual } from './filePresentation'
+import { getFileVisual } from '@/utils/filePresentation'
 import { publishDownloadSummary } from './liveSummary'
 
 const tasks = ref<Task[]>([])

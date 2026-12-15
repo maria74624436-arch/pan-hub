@@ -2,8 +2,8 @@
   <el-card class="setting-card" shadow="hover">
     <template #header>
       <div class="card-header">
-        <el-icon :size="20" color="#409eff"><UserFilled /></el-icon>
-        <span>账号管理</span>
+        <el-icon :size="19" color="#2563eb"><UserFilled /></el-icon>
+        <span class="card-header__title">账号管理</span>
         <el-tag size="small" type="info" effect="plain" class="card-header__count">
           {{ authStore.accounts.length }} 个账号
         </el-tag>
@@ -273,6 +273,12 @@ async function confirmDelete(row: AccountSummary) {
   display: flex;
   align-items: center;
   gap: 8px;
+}
+
+.card-header__title {
+  font-size: 15px;
+  font-weight: 600;
+  color: var(--app-text);
 }
 
 .card-header__count {

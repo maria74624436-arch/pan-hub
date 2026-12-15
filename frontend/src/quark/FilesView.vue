@@ -254,24 +254,15 @@
 <script setup lang="ts">
 import { computed, onMounted, ref } from 'vue'
 import { ElMessage, type TableInstance } from 'element-plus'
-import { ArrowLeft, Box, Document, Download, Folder, Headset, HomeFilled, Picture, Refresh, Search, Share, Tickets, VideoPlay } from '@element-plus/icons-vue'
+import { ArrowLeft, Download, HomeFilled, Refresh, Search, Share } from '@element-plus/icons-vue'
 import ShareDownload from './ShareDownload.vue'
 import DirectoryDownload from './DirectoryDownload.vue'
 import CreateShare from './CreateShare.vue'
 import { listFiles, createDownload, downloadDirectory, type FileEntry } from './api'
 import { formatFileSize } from '@/api/utils'
-import { getFileCategory, getFileVisual, type FileCategory } from './filePresentation'
+import { getFileCategory, getFileIcon, getFileVisual, type FileCategory } from '@/utils/filePresentation'
 
-const ICON_COMPONENTS: Record<string, unknown> = {
-  Folder,
-  VideoPlay,
-  Picture,
-  Headset,
-  Box,
-  Document,
-  Tickets,
-}
-const fileIcon = (row: FileEntry) => ICON_COMPONENTS[getFileVisual(row.file_name, row.is_dir).icon] || Document
+const fileIcon = (row: FileEntry) => getFileIcon(getFileVisual(row.file_name, row.is_dir))
 
 const trail = ref([{ id: '0', name: '全部文件' }])
 const files = ref<FileEntry[]>([])

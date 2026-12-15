@@ -4,19 +4,21 @@
     <div v-show="activeTab === 'qrcode'" class="tips-card" :class="{ collapsed: tipsCollapsed }">
       <div class="tips-header" @click="tipsCollapsed = !tipsCollapsed">
         <div class="tips-title">
-          <el-icon :size="18" color="#409eff">
-            <InfoFilled />
-          </el-icon>
-          <span>登录小贴士</span>
+          <span class="tips-title-icon">
+            <el-icon :size="15">
+              <InfoFilled />
+            </el-icon>
+          </span>
+          <span>扫码登录指南</span>
         </div>
-        <el-icon :size="16" class="collapse-icon" :class="{ rotated: tipsCollapsed }">
+        <el-icon :size="14" class="collapse-icon" :class="{ rotated: tipsCollapsed }">
           <ArrowDown />
         </el-icon>
       </div>
 
       <div v-show="!tipsCollapsed" class="tips-content">
         <div class="tips-section">
-          <h4>📱 操作步骤</h4>
+          <h4>操作步骤</h4>
           <ol>
             <li>打开百度网盘 APP</li>
             <li>点击"扫一扫"功能</li>
@@ -26,7 +28,7 @@
         </div>
 
         <div class="tips-section warning">
-          <h4>⚠️ 重要提示</h4>
+          <h4>重要提示</h4>
           <ul>
             <li><strong>扫码后请保持 APP 打开</strong></li>
             <li>不要立即在 APP 中点击确认，先稍等片刻</li>
@@ -47,18 +49,36 @@
       <!-- Logo 和标题 -->
       <div class="header">
         <div class="logo">
-          <el-icon :size="48" color="#409eff">
-            <FolderOpened />
-          </el-icon>
+          <svg viewBox="0 0 48 48" width="44" height="44" fill="none" aria-hidden="true">
+            <rect x="2" y="2" width="44" height="44" rx="14" fill="url(#loginBrandGrad)" />
+            <path
+              d="M14.5 29.2c0-3.1 2.4-5.5 5.5-5.7 1.1-3.3 4.1-5.6 7.7-5.6 4.5 0 8.1 3.6 8.1 8.1 0 .3 0 .6-.1.9 1.8.8 3 2.5 3 4.5 0 2.7-2.2 4.8-4.8 4.8H19.1c-2.6 0-4.6-2-4.6-4.6v-2.4Z"
+              fill="#fff"
+              fill-opacity=".96"
+            />
+            <defs>
+              <linearGradient id="loginBrandGrad" x1="2" y1="2" x2="46" y2="46" gradientUnits="userSpaceOnUse">
+                <stop stop-color="#3b82f6" />
+                <stop offset="1" stop-color="#1d4ed8" />
+              </linearGradient>
+            </defs>
+          </svg>
         </div>
-        <h1>{{ isAddAccountMode ? '添加百度账号' : '百度网盘 Rust 客户端' }}</h1>
+        <h1>{{ isAddAccountMode ? '添加百度账号' : 'PanHub 百度网盘' }}</h1>
         <p class="subtitle">
-          {{ isAddAccountMode ? '当前账号将保持登录，登录新账号后自动切换' : 'Baidu Netdisk Rust Client' }}
+          {{ isAddAccountMode ? '当前账号将保持登录，登录新账号后自动切换' : '高性能多网盘客户端 · Rust + Vue 3' }}
         </p>
         <!-- 只用夸克网盘时无需登录百度 -->
-        <el-button v-if="!isAddAccountMode" text type="primary" class="quark-entry" @click="router.push('/quark/files')">
-          直接使用夸克网盘
-        </el-button>
+        <button
+          v-if="!isAddAccountMode"
+          type="button"
+          class="quark-entry-pill"
+          @click="router.push('/quark/files')"
+        >
+          <span class="quark-dot" />
+          <span>直接使用夸克网盘</span>
+          <span class="quark-arrow">→</span>
+        </button>
       </div>
 
       <!-- 多账号 add 模式横幅 -->
@@ -441,7 +461,6 @@ import { useAuthStore } from '@/stores/auth'
 import { useIsMobile } from '@/utils/responsive'
 import { APP_VERSION_LABEL } from '@/utils/version'
 import {
-  FolderOpened,
   Loading,
   CircleClose,
   Refresh,
@@ -846,20 +865,31 @@ onUnmounted(() => {
   justify-content: center;
   align-items: center;
   min-height: 100vh;
-  background: linear-gradient(135deg, #667eea 0%, #764ba2 100%);
+  padding: 28px 20px;
   position: relative;
+  overflow-y: auto;
+  background-color: #f4f7fb;
+  background-image:
+    radial-gradient(at 15% 18%, rgba(59, 130, 246, 0.14) 0px, transparent 48%),
+    radial-gradient(at 86% 14%, rgba(124, 58, 237, 0.1) 0px, transparent 46%),
+    radial-gradient(at 72% 88%, rgba(14, 165, 233, 0.1) 0px, transparent 50%),
+    radial-gradient(rgba(148, 163, 184, 0.22) 1px, transparent 1px);
+  background-size: 100% 100%, 100% 100%, 100% 100%, 24px 24px;
 }
 
 .tips-card {
   position: fixed;
   top: 20px;
   right: 20px;
-  width: 320px;
-  background: white;
-  border-radius: 12px;
-  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.15);
+  width: 304px;
+  background: rgba(255, 255, 255, 0.92);
+  backdrop-filter: blur(12px);
+  -webkit-backdrop-filter: blur(12px);
+  border: 1px solid var(--app-border);
+  border-radius: 14px;
+  box-shadow: var(--app-shadow-md);
   overflow: hidden;
-  transition: all 0.3s ease;
+  transition: all 0.24s ease;
   z-index: 100;
 
   &.collapsed {
@@ -870,22 +900,37 @@ onUnmounted(() => {
     display: flex;
     align-items: center;
     justify-content: space-between;
-    padding: 12px 16px;
-    background: linear-gradient(135deg, #409eff 0%, #1890ff 100%);
-    color: white;
+    gap: 10px;
+    padding: 11px 14px;
+    background: var(--app-surface-muted);
+    border-bottom: 1px solid var(--app-border-light);
+    color: var(--app-text);
     cursor: pointer;
     user-select: none;
+    transition: background-color 0.15s ease;
 
     .tips-title {
       display: flex;
       align-items: center;
       gap: 8px;
-      font-size: 14px;
+      font-size: 13px;
       font-weight: 600;
     }
 
+    .tips-title-icon {
+      width: 24px;
+      height: 24px;
+      border-radius: 7px;
+      background: var(--app-primary-soft);
+      color: var(--app-primary);
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+    }
+
     .collapse-icon {
-      transition: transform 0.3s ease;
+      color: var(--app-text-muted);
+      transition: transform 0.24s ease;
 
       &.rotated {
         transform: rotate(-90deg);
@@ -893,61 +938,66 @@ onUnmounted(() => {
     }
 
     &:hover {
-      background: linear-gradient(135deg, #2080ff 0%, #0070ff 100%);
+      background: var(--app-surface-subtle);
     }
   }
 
+  &.collapsed .tips-header {
+    border-bottom: none;
+  }
+
   .tips-content {
-    padding: 16px;
+    padding: 14px 16px;
     max-height: calc(100vh - 120px);
     overflow-y: auto;
 
     .tips-section {
-      margin-bottom: 16px;
+      margin-bottom: 14px;
 
       &:last-child {
         margin-bottom: 0;
       }
 
       h4 {
-        margin: 0 0 8px 0;
-        font-size: 14px;
+        margin: 0 0 6px 0;
+        font-size: 12.5px;
         font-weight: 600;
-        color: #333;
+        color: var(--app-text);
+        letter-spacing: 0.01em;
       }
 
       ol, ul {
         margin: 0;
-        padding-left: 20px;
-        font-size: 13px;
-        line-height: 1.8;
-        color: #666;
+        padding-left: 18px;
+        font-size: 12.5px;
+        line-height: 1.75;
+        color: var(--app-text-secondary);
 
         li {
-          margin-bottom: 4px;
+          margin-bottom: 3px;
 
           strong {
-            color: #333;
+            color: var(--app-text);
             font-weight: 600;
           }
         }
       }
 
       &.warning {
-        background: #fff7e6;
-        padding: 12px;
-        border-radius: 8px;
-        border-left: 3px solid #fa8c16;
+        background: var(--app-warning-soft);
+        padding: 10px 12px;
+        border-radius: 10px;
+        border: 1px solid #fde68a;
 
         h4 {
-          color: #d46b08;
+          color: #b45309;
         }
 
         ul li {
-          color: #ad6800;
+          color: #92400e;
 
           strong {
-            color: #ad4e00;
+            color: #78350f;
           }
         }
       }
@@ -959,255 +1009,12 @@ onUnmounted(() => {
           gap: 6px;
           margin: 0;
           font-size: 12px;
-          color: #666;
+          color: var(--app-text-secondary);
           line-height: 1.6;
-          padding: 10px;
-          background: #f0f9ff;
-          border-radius: 6px;
-        }
-      }
-    }
-
-    /* 自定义滚动条 */
-    &::-webkit-scrollbar {
-      width: 6px;
-    }
-
-    &::-webkit-scrollbar-track {
-      background: #f1f1f1;
-      border-radius: 3px;
-    }
-
-    &::-webkit-scrollbar-thumb {
-      background: #c1c1c1;
-      border-radius: 3px;
-
-      &:hover {
-        background: #a8a8a8;
-      }
-    }
-  }
-}
-
-/* 移动端适配 */
-@media (max-width: 768px) {
-  .login-container {
-    padding: 16px;
-    align-items: flex-start;
-    padding-top: 40px;
-    padding-bottom: 100px; /* 为底部小贴士留出空间（折叠状态） */
-  }
-
-  /* 小贴士展开时，增加底部内边距 */
-  .login-container.tips-expanded {
-    padding-bottom: 60vh; /* 展开时预留更多空间，避免遮挡 */
-  }
-
-  .tips-card {
-    position: fixed;
-    top: auto;
-    bottom: 0;
-    left: 0;
-    right: 0;
-    width: 100%;
-    border-radius: 16px 16px 0 0;
-    font-size: 12px;
-    max-height: 55vh;
-    z-index: 100;
-    box-shadow: 0 -4px 12px rgba(0, 0, 0, 0.15);
-
-    &.collapsed {
-      width: 100%;
-      max-height: auto;
-    }
-
-    .tips-header {
-      /* 添加提示，让用户知道可以点击展开 */
-      &::after {
-        content: '（点击查看提示）';
-        font-size: 11px;
-        color: rgba(255, 255, 255, 0.8);
-        margin-left: 4px;
-      }
-    }
-
-    &:not(.collapsed) .tips-header::after {
-      content: '（点击收起）';
-    }
-
-    .tips-content {
-      max-height: 45vh;
-      overflow-y: auto;
-    }
-  }
-
-  .login-card {
-    padding: 24px 20px;
-    border-radius: 12px;
-    margin: 0;
-    width: 100%;
-    max-width: 100%;
-    box-shadow: 0 10px 30px rgba(0, 0, 0, 0.2);
-  }
-
-  .header {
-    margin-bottom: 24px;
-
-    .logo {
-      margin-bottom: 12px;
-    }
-
-    h1 {
-      font-size: 20px;
-      line-height: 1.3;
-    }
-
-    .subtitle {
-      font-size: 11px;
-    }
-  }
-
-  .qrcode-section {
-    min-height: 280px;
-  }
-
-  .qrcode-image {
-    width: 200px;
-    height: 200px;
-    padding: 12px;
-    margin-bottom: 16px;
-
-    .expired-mask,
-    .scanned-mask {
-      p {
-        font-size: 14px;
-        margin: 12px 0 16px 0;
-      }
-
-      .success-text {
-        font-size: 16px;
-      }
-
-      .hint-text {
-        font-size: 13px;
-      }
-    }
-  }
-
-  .loading {
-    p {
-      font-size: 13px;
-    }
-  }
-
-  .error-state {
-    .error-text {
-      font-size: 13px;
-      padding: 0 16px;
-    }
-  }
-
-  .scan-tips {
-    margin-bottom: 12px;
-
-    .tip-item {
-      padding: 10px;
-      font-size: 12px;
-
-      &.success {
-        padding: 12px;
-
-        .success-header {
-          .success-title {
-            font-size: 14px;
-          }
-        }
-
-        .important-notes {
-          .note-item {
-            padding: 8px 10px;
-            font-size: 12px;
-            gap: 6px;
-          }
-        }
-      }
-    }
-  }
-
-  .countdown {
-    font-size: 12px;
-  }
-
-  .footer {
-    margin-top: 24px;
-    font-size: 11px;
-
-    p {
-      margin: 2px 0;
-    }
-
-    .version {
-      font-size: 11px;
-    }
-  }
-}
-
-/* 小屏幕（手机横屏）适配 */
-@media (max-width: 768px) and (max-height: 600px) {
-  .login-container {
-    padding-top: 20px;
-    padding-bottom: 60px;
-  }
-
-  .login-card {
-    padding: 20px 16px;
-  }
-
-  .header {
-    margin-bottom: 16px;
-  }
-
-  .qrcode-section {
-    min-height: 200px;
-  }
-
-  .qrcode-image {
-    width: 160px;
-    height: 160px;
-    padding: 8px;
-  }
-
-  .footer {
-    margin-top: 16px;
-  }
-}
-
-/* 超小屏幕（手机竖屏小尺寸）适配 */
-@media (max-width: 375px) {
-  .login-card {
-    padding: 20px 16px;
-  }
-
-  .header {
-    h1 {
-      font-size: 18px;
-    }
-  }
-
-  .qrcode-image {
-    width: 180px;
-    height: 180px;
-  }
-
-  .scan-tips {
-    .tip-item {
-      font-size: 11px;
-
-      &.success {
-        .important-notes {
-          .note-item {
-            font-size: 11px;
-          }
+          padding: 10px 12px;
+          background: var(--app-surface-muted);
+          border: 1px solid var(--app-border-light);
+          border-radius: 10px;
         }
       }
     }
@@ -1216,37 +1023,139 @@ onUnmounted(() => {
 
 .login-card {
   width: 100%;
-  max-width: 480px;
-  padding: 40px;
-  background: white;
-  border-radius: 16px;
-  box-shadow: 0 20px 60px rgba(0, 0, 0, 0.3);
+  max-width: 468px;
+  padding: 36px 36px 28px;
+  background: rgba(255, 255, 255, 0.96);
+  backdrop-filter: blur(16px);
+  -webkit-backdrop-filter: blur(16px);
+  border: 1px solid rgba(226, 232, 240, 0.95);
+  border-radius: 20px;
+  box-shadow:
+    0 24px 64px -16px rgba(15, 23, 42, 0.12),
+    0 4px 16px -4px rgba(15, 23, 42, 0.05);
 }
 
 .header {
   text-align: center;
-  margin-bottom: 40px;
+  margin-bottom: 24px;
 
   .logo {
-    margin-bottom: 20px;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    margin-bottom: 14px;
+    filter: drop-shadow(0 6px 14px rgba(37, 99, 235, 0.24));
   }
 
   h1 {
-    margin: 0 0 8px 0;
-    font-size: 28px;
-    font-weight: 600;
-    color: #333;
+    margin: 0 0 6px 0;
+    font-size: 22px;
+    font-weight: 700;
+    color: var(--app-text);
+    letter-spacing: -0.02em;
   }
 
   .subtitle {
     margin: 0;
-    font-size: 14px;
-    color: #999;
+    font-size: 13px;
+    color: var(--app-text-muted);
+  }
+}
+
+.quark-entry-pill {
+  margin-top: 14px;
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  padding: 6px 14px;
+  border-radius: 999px;
+  border: 1px solid var(--app-border);
+  background: var(--app-surface-muted);
+  color: var(--app-text-secondary);
+  font-size: 12.5px;
+  font-weight: 500;
+  cursor: pointer;
+  transition: all 0.16s ease;
+
+  .quark-dot {
+    width: 7px;
+    height: 7px;
+    border-radius: 50%;
+    background: #7c3aed;
+  }
+
+  .quark-arrow {
+    color: var(--app-text-muted);
+    transition: transform 0.16s ease, color 0.16s ease;
+  }
+
+  &:hover {
+    border-color: #c4b5fd;
+    background: #f5f3ff;
+    color: #6d28d9;
+
+    .quark-arrow {
+      color: #6d28d9;
+      transform: translateX(2px);
+    }
+  }
+}
+
+.add-account-banner {
+  margin-bottom: 18px;
+}
+
+.add-account-banner__content {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+/* ===== 登录方式 Segmented Tab ===== */
+.login-tabs {
+  display: grid;
+  grid-template-columns: repeat(4, 1fr);
+  gap: 4px;
+  padding: 4px;
+  margin-bottom: 22px;
+  border-radius: 12px;
+  border: 1px solid var(--app-border-light);
+  background: var(--app-surface-subtle);
+}
+
+.tab-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 5px;
+  padding: 9px 4px;
+  border: none;
+  border-radius: 8px;
+  background: transparent;
+  font-size: 12.5px;
+  font-weight: 500;
+  white-space: nowrap;
+  color: var(--app-text-secondary);
+  cursor: pointer;
+  transition: background-color 0.16s ease, color 0.16s ease, box-shadow 0.16s ease;
+
+  &:hover:not(.active) {
+    color: var(--app-text);
+    background: rgba(255, 255, 255, 0.55);
+  }
+
+  &.active {
+    background: var(--app-surface);
+    color: var(--app-primary);
+    font-weight: 600;
+    box-shadow: 0 1px 3px rgba(15, 23, 42, 0.08), 0 1px 1px rgba(15, 23, 42, 0.04);
   }
 }
 
 .qrcode-section {
-  min-height: 400px;
+  min-height: 320px;
   display: flex;
   flex-direction: column;
   justify-content: center;
@@ -1255,10 +1164,12 @@ onUnmounted(() => {
 
 .loading {
   text-align: center;
+  color: var(--app-primary);
 
   p {
-    margin-top: 16px;
-    color: #666;
+    margin-top: 12px;
+    font-size: 13px;
+    color: var(--app-text-secondary);
   }
 }
 
@@ -1266,9 +1177,9 @@ onUnmounted(() => {
   text-align: center;
 
   .error-text {
-    margin: 20px 0;
-    color: #f56c6c;
-    font-size: 14px;
+    margin: 16px 0;
+    color: var(--app-danger-strong);
+    font-size: 13.5px;
   }
 }
 
@@ -1281,90 +1192,91 @@ onUnmounted(() => {
 
 .qrcode-image {
   position: relative;
-  width: 280px;
-  height: 280px;
-  padding: 20px;
-  background: white;
-  border: 2px solid #e0e0e0;
-  border-radius: 12px;
-  margin-bottom: 20px;
+  width: 224px;
+  height: 224px;
+  padding: 14px;
+  background: #ffffff;
+  border: 1px solid var(--app-border);
+  border-radius: 16px;
+  box-shadow: var(--app-shadow-sm);
+  margin-bottom: 18px;
 
   img {
     width: 100%;
     height: 100%;
     display: block;
+    border-radius: 6px;
   }
 
   .expired-mask {
     position: absolute;
-    top: 0;
-    left: 0;
-    right: 0;
-    bottom: 0;
-    background: rgba(0, 0, 0, 0.8);
-    border-radius: 12px;
+    inset: 0;
+    background: rgba(15, 23, 42, 0.78);
+    backdrop-filter: blur(4px);
+    border-radius: 16px;
     display: flex;
     flex-direction: column;
     justify-content: center;
     align-items: center;
-    color: white;
+    color: #ffffff;
 
     p {
-      margin: 16px 0 24px 0;
-      font-size: 16px;
+      margin: 12px 0 18px 0;
+      font-size: 14px;
+      font-weight: 500;
     }
   }
 
   .scanned-mask {
     position: absolute;
-    top: 0;
-    left: 0;
-    right: 0;
-    bottom: 0;
-    background: rgba(103, 194, 58, 0.95);
-    border-radius: 12px;
+    inset: 0;
+    background: rgba(16, 185, 129, 0.94);
+    backdrop-filter: blur(4px);
+    border-radius: 16px;
     display: flex;
     flex-direction: column;
     justify-content: center;
     align-items: center;
-    color: white;
-    animation: fadeIn 0.3s ease-in-out;
+    color: #ffffff;
+    animation: fadeIn 0.25s ease-out;
 
     .success-text {
-      margin: 16px 0 8px 0;
-      font-size: 18px;
+      margin: 12px 0 4px 0;
+      font-size: 16px;
       font-weight: 600;
     }
 
     .hint-text {
-      margin: 0 0 24px 0;
-      font-size: 14px;
-      opacity: 0.9;
+      margin: 0 0 18px 0;
+      font-size: 13px;
+      opacity: 0.92;
     }
   }
 }
 
 .scan-tips {
   width: 100%;
-  margin-bottom: 16px;
+  margin-bottom: 12px;
 
   .tip-item {
     display: flex;
     align-items: center;
     justify-content: center;
     gap: 8px;
-    padding: 12px;
-    background: #f0f9ff;
-    border-radius: 8px;
-    font-size: 14px;
-    color: #409eff;
+    padding: 10px 14px;
+    background: var(--app-primary-soft);
+    border: 1px solid #dbeafe;
+    border-radius: 10px;
+    font-size: 13px;
+    font-weight: 500;
+    color: var(--app-primary);
 
     &.success {
       flex-direction: column;
-      gap: 12px;
-      background: linear-gradient(135deg, #f0f9f0 0%, #e8f5e9 100%);
-      border: 2px solid #67c23a;
-      padding: 16px;
+      gap: 10px;
+      background: var(--app-success-soft);
+      border: 1px solid #a7f3d0;
+      padding: 14px;
       animation: pulse 2s ease-in-out infinite;
 
       .success-header {
@@ -1373,9 +1285,9 @@ onUnmounted(() => {
         gap: 8px;
 
         .success-title {
-          font-size: 16px;
+          font-size: 14.5px;
           font-weight: 600;
-          color: #67c23a;
+          color: var(--app-success-strong);
         }
       }
 
@@ -1383,20 +1295,18 @@ onUnmounted(() => {
         width: 100%;
         display: flex;
         flex-direction: column;
-        gap: 10px;
-        margin-top: 4px;
+        gap: 8px;
 
         .note-item {
           display: flex;
           align-items: center;
           gap: 8px;
-          padding: 10px 12px;
-          background: #fff;
-          border-radius: 6px;
-          border-left: 3px solid #e6a23c;
-          font-size: 13px;
-          color: #333;
-          box-shadow: 0 2px 4px rgba(0, 0, 0, 0.1);
+          padding: 9px 11px;
+          background: #ffffff;
+          border-radius: 8px;
+          border: 1px solid #fde68a;
+          font-size: 12.5px;
+          color: var(--app-text);
 
           &.highlight {
             font-weight: 500;
@@ -1414,17 +1324,17 @@ onUnmounted(() => {
 
 @keyframes pulse {
   0%, 100% {
-    box-shadow: 0 0 0 0 rgba(103, 194, 58, 0.4);
+    box-shadow: 0 0 0 0 rgba(16, 185, 129, 0.25);
   }
   50% {
-    box-shadow: 0 0 0 8px rgba(103, 194, 58, 0);
+    box-shadow: 0 0 0 6px rgba(16, 185, 129, 0);
   }
 }
 
 @keyframes fadeIn {
   from {
     opacity: 0;
-    transform: scale(0.9);
+    transform: scale(0.95);
   }
   to {
     opacity: 1;
@@ -1434,62 +1344,29 @@ onUnmounted(() => {
 
 .countdown {
   text-align: center;
-  font-size: 13px;
-  color: #999;
+  font-size: 12px;
+  color: var(--app-text-muted);
+  font-variant-numeric: tabular-nums;
 }
 
 .footer {
-  margin-top: 40px;
-  text-align: center;
+  margin-top: 24px;
+  padding-top: 16px;
+  border-top: 1px solid var(--app-border-light);
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
   font-size: 12px;
-  color: #999;
+  color: var(--app-text-muted);
 
   p {
-    margin: 4px 0;
+    margin: 0;
   }
 
   .version {
     font-weight: 600;
-    color: #666;
-  }
-}
-
-/* ===== 登录方式 Tab ===== */
-.login-tabs {
-  display: flex;
-  gap: 0;
-  margin-bottom: 24px;
-  border-radius: 10px;
-  overflow: hidden;
-  border: 1.5px solid #e0e0e0;
-  background: #f5f5f5;
-}
-
-.tab-btn {
-  flex: 1;
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  gap: 6px;
-  padding: 10px 4px;
-  border: none;
-  background: transparent;
-  /* 四个 Tab 并排，窄屏下用 13px 避免换行 */
-  font-size: 13px;
-  font-weight: 500;
-  white-space: nowrap;
-  color: #888;
-  cursor: pointer;
-  transition: all 0.2s ease;
-
-  &:hover:not(.active) {
-    color: #409eff;
-    background: rgba(64, 158, 255, 0.06);
-  }
-
-  &.active {
-    background: #409eff;
-    color: white;
+    color: var(--app-text-secondary);
+    font-variant-numeric: tabular-nums;
   }
 }
 
@@ -1498,15 +1375,15 @@ onUnmounted(() => {
   width: 100%;
   display: flex;
   flex-direction: column;
-  gap: 16px;
-  padding-bottom: 8px;
+  gap: 14px;
+  padding-bottom: 4px;
 }
 
 .cookie-tips {
-  background: #f0f9ff;
-  border: 1px solid #bae0ff;
-  border-radius: 8px;
-  padding: 14px 16px;
+  background: var(--app-surface-muted);
+  border: 1px solid var(--app-border);
+  border-radius: 12px;
+  padding: 13px 15px;
 
   .cookie-tips-title {
     display: flex;
@@ -1514,28 +1391,28 @@ onUnmounted(() => {
     gap: 6px;
     font-size: 13px;
     font-weight: 600;
-    color: #1677ff;
-    margin-bottom: 10px;
+    color: var(--app-primary);
+    margin-bottom: 8px;
   }
 
   .cookie-steps {
     margin: 0;
-    padding-left: 20px;
-    font-size: 13px;
-    line-height: 1.9;
-    color: #555;
+    padding-left: 18px;
+    font-size: 12.5px;
+    line-height: 1.8;
+    color: var(--app-text-secondary);
 
     li {
       strong {
-        color: #333;
+        color: var(--app-text);
       }
       code {
-        background: #e6f4ff;
-        border-radius: 3px;
+        background: var(--app-primary-soft);
+        border-radius: 4px;
         padding: 1px 5px;
-        font-size: 12px;
-        color: #0958d9;
-        font-family: monospace;
+        font-size: 11.5px;
+        color: var(--app-primary-hover);
+        font-family: var(--app-font-mono);
       }
     }
   }
@@ -1546,20 +1423,20 @@ onUnmounted(() => {
     gap: 6px;
     margin-top: 10px;
     padding: 8px 10px;
-    background: #fffbe6;
-    border: 1px solid #ffe58f;
-    border-radius: 6px;
+    background: var(--app-warning-soft);
+    border: 1px solid #fde68a;
+    border-radius: 8px;
     font-size: 12px;
-    color: #7c4c00;
+    color: #92400e;
     line-height: 1.5;
 
     span {
       flex: 1;
       code {
-        background: #fff3cd;
+        background: #fef3c7;
         padding: 0 4px;
         border-radius: 3px;
-        font-family: monospace;
+        font-family: var(--app-font-mono);
       }
     }
   }
@@ -1567,29 +1444,29 @@ onUnmounted(() => {
 
 .cookie-input-wrap {
   :deep(.el-textarea__inner) {
-    font-family: monospace;
+    font-family: var(--app-font-mono);
     font-size: 12px;
     line-height: 1.6;
-    border-radius: 8px;
+    border-radius: 10px;
   }
 }
 
-/* ===== 账密登录区域 ===== */
+/* ===== 账密 / 短信登录区域 ===== */
 .password-section {
   width: 100%;
   display: flex;
   flex-direction: column;
-  gap: 16px;
-  padding-bottom: 8px;
+  gap: 14px;
+  padding-bottom: 4px;
 }
 
 .pw-note,
 .verify-tip {
   display: flex;
   align-items: flex-start;
-  gap: 6px;
+  gap: 7px;
   padding: 10px 12px;
-  border-radius: 6px;
+  border-radius: 10px;
   font-size: 12px;
   line-height: 1.6;
 
@@ -1599,15 +1476,15 @@ onUnmounted(() => {
 }
 
 .pw-note {
-  background: #fffbe6;
-  border: 1px solid #ffe58f;
-  color: #7c4c00;
+  background: var(--app-warning-soft);
+  border: 1px solid #fde68a;
+  color: #92400e;
 }
 
 .verify-tip {
-  background: #f0f9ff;
-  border: 1px solid #bae0ff;
-  color: #1677ff;
+  background: var(--app-primary-soft);
+  border: 1px solid #dbeafe;
+  color: #1e40af;
 }
 
 .sms-row {
@@ -1623,13 +1500,13 @@ onUnmounted(() => {
 .pw-error {
   display: flex;
   align-items: flex-start;
-  gap: 6px;
+  gap: 7px;
   padding: 10px 12px;
-  background: #fff2f0;
-  border: 1px solid #ffccc7;
-  border-radius: 6px;
-  font-size: 13px;
-  color: #cf1322;
+  background: var(--app-danger-soft);
+  border: 1px solid #fecaca;
+  border-radius: 10px;
+  font-size: 12.5px;
+  color: var(--app-danger-strong);
   line-height: 1.5;
 
   span {
@@ -1641,7 +1518,92 @@ onUnmounted(() => {
 .pw-submit-btn {
   width: 100%;
   height: 44px;
-  font-size: 15px;
-  border-radius: 8px;
+  font-size: 14.5px;
+  font-weight: 600;
+  border-radius: 10px;
+}
+
+/* 移动端适配 */
+@media (max-width: 768px) {
+  .login-container {
+    padding: 16px;
+    align-items: flex-start;
+    padding-top: 28px;
+    padding-bottom: 92px;
+  }
+
+  .login-container.tips-expanded {
+    padding-bottom: 58vh;
+  }
+
+  .tips-card {
+    position: fixed;
+    top: auto;
+    bottom: 0;
+    left: 0;
+    right: 0;
+    width: 100%;
+    border-radius: 16px 16px 0 0;
+    max-height: 55vh;
+    z-index: 100;
+    box-shadow: 0 -8px 28px rgba(15, 23, 42, 0.12);
+
+    &.collapsed {
+      width: 100%;
+    }
+
+    .tips-header::after {
+      content: '点击展开';
+      font-size: 11px;
+      color: var(--app-text-muted);
+      margin-left: auto;
+      margin-right: 6px;
+    }
+
+    &:not(.collapsed) .tips-header::after {
+      content: '收起';
+    }
+
+    .tips-content {
+      max-height: 45vh;
+      overflow-y: auto;
+    }
+  }
+
+  .login-card {
+    padding: 24px 18px 20px;
+    border-radius: 16px;
+    max-width: 100%;
+  }
+
+  .header {
+    margin-bottom: 20px;
+
+    h1 {
+      font-size: 19px;
+    }
+  }
+
+  .tab-btn {
+    font-size: 12px;
+    gap: 3px;
+    padding: 8px 2px;
+  }
+
+  .qrcode-section {
+    min-height: 260px;
+  }
+
+  .qrcode-image {
+    width: 192px;
+    height: 192px;
+    padding: 10px;
+  }
+
+  .footer {
+    flex-direction: column;
+    gap: 4px;
+    margin-top: 20px;
+  }
 }
 </style>

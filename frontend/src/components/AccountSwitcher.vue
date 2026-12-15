@@ -189,17 +189,21 @@ async function onCommand(cmd: string | number) {
 .account-switcher__trigger {
   display: inline-flex;
   align-items: center;
-  gap: 6px;
-  padding: 4px 8px;
-  border-radius: 6px;
+  gap: 8px;
+  padding: 4px 12px 4px 5px;
+  border-radius: 999px;
+  border: 1px solid var(--app-border, #e2e8f0);
+  background: var(--app-surface, #ffffff);
+  box-shadow: var(--app-shadow-xs);
   cursor: pointer;
-  transition: background-color 0.15s ease;
+  transition: background-color 0.15s ease, border-color 0.15s ease, box-shadow 0.15s ease;
   outline: none;
 }
 
 .account-switcher__trigger:hover,
 .account-switcher__trigger:focus {
-  background-color: var(--el-fill-color-light);
+  background-color: var(--app-surface-muted, #f8fafc);
+  border-color: var(--app-border-strong, #cbd5e1);
 }
 
 .account-switcher__avatar {
@@ -207,30 +211,32 @@ async function onCommand(cmd: string | number) {
 }
 
 .account-switcher__name {
-  max-width: 120px;
+  max-width: 132px;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
-  font-size: 14px;
-  color: var(--el-text-color-primary);
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--app-text, #0f172a);
 }
 
 .account-switcher__caret {
-  color: var(--el-text-color-secondary);
+  color: var(--app-text-muted, #94a3b8);
   font-size: 12px;
 }
 
 .account-switcher__menu {
-  min-width: 240px;
+  min-width: 248px;
 }
 
 .account-switcher__header {
   display: flex;
   align-items: center;
   gap: 6px;
-  padding: 8px 12px 4px 12px;
+  padding: 8px 12px 6px 12px;
   font-size: 12px;
-  color: var(--el-text-color-secondary);
+  font-weight: 600;
+  color: var(--app-text-muted, #94a3b8);
 }
 
 .account-switcher__item {

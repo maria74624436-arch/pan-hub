@@ -146,56 +146,63 @@ onBeforeUnmount(removeListeners)
 .file-context-menu {
   position: fixed;
   z-index: 3000;
-  min-width: 160px;
-  padding: 4px 0;
-  background: var(--el-bg-color-overlay, #fff);
-  border: 1px solid var(--el-border-color-light, #e4e7ed);
-  border-radius: 6px;
-  box-shadow: var(--el-box-shadow-light, 0 2px 12px rgba(0, 0, 0, 0.1));
+  min-width: 176px;
+  padding: 6px;
+  background: rgba(255, 255, 255, 0.96);
+  backdrop-filter: blur(12px);
+  -webkit-backdrop-filter: blur(12px);
+  border: 1px solid var(--app-border, #e2e8f0);
+  border-radius: 12px;
+  box-shadow: var(--app-shadow-md, 0 10px 30px rgba(15, 23, 42, 0.12));
   user-select: none;
 }
 
 .file-context-menu__item {
   display: flex;
   align-items: center;
-  gap: 8px;
-  padding: 0 16px;
+  gap: 9px;
+  padding: 0 11px;
   height: 34px;
-  font-size: 14px;
-  color: var(--el-text-color-regular, #606266);
+  border-radius: 8px;
+  font-size: 13.5px;
+  font-weight: 500;
+  color: var(--app-text-secondary, #475569);
   cursor: pointer;
   white-space: nowrap;
+  transition: background-color 0.12s ease, color 0.12s ease;
 
   &:hover {
-    background: var(--el-color-primary-light-9, #ecf5ff);
-    color: var(--el-color-primary, #409eff);
+    background: var(--app-primary-soft, #eff6ff);
+    color: var(--app-primary, #2563eb);
   }
 
   &.is-danger {
-    color: var(--el-color-danger, #f56c6c);
+    color: var(--app-danger-strong, #dc2626);
 
     &:hover {
-      background: var(--el-color-danger-light-9, #fef0f0);
+      background: var(--app-danger-soft, #fef2f2);
+      color: var(--app-danger-strong, #dc2626);
     }
   }
 
   &.is-disabled {
-    color: var(--el-text-color-disabled, #c0c4cc);
+    color: var(--app-text-faint, #cbd5e1);
     cursor: not-allowed;
 
     &:hover {
       background: transparent;
+      color: var(--app-text-faint, #cbd5e1);
     }
   }
 }
 
 .file-context-menu__icon {
-  font-size: 16px;
+  font-size: 15px;
 }
 
 .file-context-menu__divider {
   height: 1px;
-  margin: 4px 0;
-  background: var(--el-border-color-lighter, #ebeef5);
+  margin: 5px 4px;
+  background: var(--app-border-light, #edf1f7);
 }
 </style>

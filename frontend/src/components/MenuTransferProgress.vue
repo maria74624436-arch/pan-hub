@@ -51,14 +51,19 @@ const detailText = computed(() => {
 <style scoped lang="scss">
 .transfer-count {
   margin-left: auto;
-  padding-left: 8px;
-  font-size: 12px;
+  padding: 1px 7px;
+  border-radius: 999px;
+  font-size: 11px;
+  font-weight: 600;
+  line-height: 16px;
   font-variant-numeric: tabular-nums;
-  color: rgba(255, 255, 255, 0.85);
+  background: var(--app-primary-soft, #eff6ff);
+  color: var(--app-primary, #2563eb);
   white-space: nowrap;
 
   &.has-failed {
-    color: #f89898;
+    background: var(--app-danger-soft, #fef2f2);
+    color: var(--app-danger-strong, #dc2626);
   }
 }
 
@@ -73,34 +78,37 @@ const detailText = computed(() => {
 
   .transfer-count {
     margin-left: 0;
-    padding-left: 0;
   }
 
   .transfer-detail {
     font-size: 11px;
-    color: rgba(255, 255, 255, 0.6);
+    color: var(--app-text-muted, #94a3b8);
     white-space: nowrap;
     overflow: hidden;
     text-overflow: ellipsis;
     max-width: 100%;
+    margin-top: 2px;
   }
 }
 
 // 菜单项底部的细进度条（菜单项需为 position: relative）
 .transfer-bar {
   position: absolute;
-  left: 0;
-  bottom: 0;
+  left: 8px;
+  right: 8px;
+  bottom: 2px;
   height: 2px;
-  background: #67c23a;
+  border-radius: 999px;
+  background: var(--app-success, #10b981);
   transition: width 0.4s ease;
   pointer-events: none;
 
   &.paused {
-    background: #909399;
+    background: var(--app-text-muted, #94a3b8);
   }
 
   &.indeterminate {
+    right: auto;
     width: 30%;
     animation: transfer-bar-slide 1.4s ease-in-out infinite;
   }

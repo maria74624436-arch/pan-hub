@@ -133,9 +133,9 @@ const storagePercentage = computed(() => {
 
 const storageColor = computed(() => {
   const p = storagePercentage.value
-  if (p >= 90) return '#f56c6c'
-  if (p >= 70) return '#e6a23c'
-  return '#409eff'
+  if (p >= 90) return '#ef4444'
+  if (p >= 70) return '#f59e0b'
+  return '#2563eb'
 })
 
 function handleClose() {
@@ -145,14 +145,14 @@ function handleClose() {
 
 <style scoped lang="scss">
 .profile-content {
-  padding: 0 10px;
+  padding: 0 4px;
 }
 
 .profile-header {
   display: flex;
   flex-direction: column;
   align-items: center;
-  margin-bottom: 24px;
+  margin-bottom: 20px;
 
   .profile-name {
     margin-top: 12px;
@@ -161,29 +161,33 @@ function handleClose() {
     h3 {
       margin: 0 0 8px 0;
       font-size: 18px;
-      color: #303133;
+      font-weight: 700;
+      color: var(--app-text);
     }
   }
 }
 
 .profile-details {
-  margin-bottom: 20px;
+  margin-bottom: 18px;
 }
 
 .storage-section {
-  background: #f5f7fa;
-  padding: 16px;
-  border-radius: 8px;
+  background: var(--app-surface-muted);
+  border: 1px solid var(--app-border-light);
+  padding: 14px 16px;
+  border-radius: 12px;
 
   .storage-header {
     display: flex;
     justify-content: space-between;
     margin-bottom: 10px;
-    font-size: 14px;
-    color: #606266;
+    font-size: 13px;
+    font-weight: 500;
+    color: var(--app-text-secondary);
 
     .storage-text {
-      color: #909399;
+      color: var(--app-text-muted);
+      font-variant-numeric: tabular-nums;
     }
   }
 }

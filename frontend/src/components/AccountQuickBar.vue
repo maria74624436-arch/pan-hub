@@ -70,25 +70,28 @@ async function handleSwitch(uid: number) {
   align-items: center;
   gap: 6px;
   max-width: 160px;
-  padding: 3px 10px 3px 4px;
-  border: 1px solid var(--el-border-color);
-  border-radius: 16px;
-  background: var(--el-bg-color);
-  color: var(--el-text-color-regular);
-  font-size: 13px;
+  padding: 4px 11px 4px 5px;
+  border: 1px solid var(--app-border, #e2e8f0);
+  border-radius: 999px;
+  background: var(--app-surface, #ffffff);
+  color: var(--app-text-secondary, #475569);
+  font-size: 12.5px;
+  font-weight: 500;
   cursor: pointer;
-  transition: border-color 0.15s ease, color 0.15s ease, background-color 0.15s ease;
+  transition: border-color 0.15s ease, color 0.15s ease, background-color 0.15s ease, box-shadow 0.15s ease;
 }
 
 .account-quick-bar__item:hover:not(:disabled) {
-  border-color: var(--el-color-primary);
-  color: var(--el-color-primary);
+  border-color: var(--app-border-strong, #cbd5e1);
+  background: var(--app-surface-muted, #f8fafc);
+  color: var(--app-text, #0f172a);
 }
 
 .account-quick-bar__item.is-active {
-  border-color: var(--el-color-primary);
-  background: var(--el-color-primary-light-9);
-  color: var(--el-color-primary);
+  border-color: #bfdbfe;
+  background: var(--app-primary-soft, #eff6ff);
+  color: var(--app-primary, #2563eb);
+  font-weight: 600;
   cursor: default;
 }
 

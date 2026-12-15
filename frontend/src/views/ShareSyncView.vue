@@ -1,27 +1,26 @@
 <template>
-  <div class="share-sync-view">
+  <div class="share-sync-view" :class="{ 'is-mobile': isMobile }">
     <!-- 顶部工具栏（与其他页面一致） -->
     <div class="toolbar">
       <div class="header-left">
-        <h2 v-if="!isMobile">分享同步</h2>
+        <el-tag type="info" effect="light" size="default" class="tabular-nums">
+          {{ displayedSubscriptions.length }} 个订阅
+        </el-tag>
         <AccountFilter
             v-if="authStore.hasMultipleAccounts"
             v-model="ownerFilter"
             :counts="ownerFilterCounts"
             :total-count="subscriptions.length"
-            size="large"
+            size="default"
             class="account-filter-slot"
         />
       </div>
       <div class="header-right">
-        <el-button type="primary" :icon="Plus" @click="showTransferDialog = true">新增</el-button>
+        <el-button type="primary" :icon="Plus" @click="showTransferDialog = true">新增订阅</el-button>
       </div>
     </div>
 
     <div class="ss-content">
-      <!-- 订阅卡片列表（自动备份风格：卡片 + 内联进行中子任务），占满全宽 -->
-      <div class="ss-list-title">订阅列表（{{ displayedSubscriptions.length }}）</div>
-
       <el-empty
           v-if="displayedSubscriptions.length === 0"
           :description="ownerFilter === null ? '还没有订阅' : '当前账号下没有订阅'"
@@ -108,7 +107,7 @@
               >
                 {{ s.enabled ? '停用' : '启用' }}
               </el-button>
-              <el-button size="small" type="danger" :icon="Delete" @click="removeSubscription(s)" />
+              <el-button size="small" type="danger" plain :icon="Delete" @click="removeSubscription(s)" />
             </div>
           </div>
 
@@ -1867,63 +1866,61 @@ onUnmounted(() => {
   height: 100%;
   display: flex;
   flex-direction: column;
-  background: #f5f5f5;
+  background: var(--app-bg);
+
+  &.is-mobile {
+    .toolbar {
+      padding: 10px 14px;
+    }
+
+    .ss-content {
+      padding: 12px 14px;
+    }
+  }
 }
 
-// 顶部工具栏（与转存管理等页面一致）
 .toolbar {
   display: flex;
   justify-content: space-between;
   align-items: center;
-  background: white;
-  border-bottom: 1px solid #e0e0e0;
-  padding: 16px 20px;
+  background: var(--app-surface);
+  border-bottom: 1px solid var(--app-border);
+  padding: 12px 24px;
+  gap: 12px;
+  flex-wrap: wrap;
 
   .header-left {
     display: flex;
     align-items: center;
-    gap: 20px;
-
-    h2 {
-      margin: 0;
-      font-size: 18px;
-      color: #333;
-    }
+    gap: 12px;
+    flex-wrap: wrap;
   }
 
   .header-right {
     display: flex;
-    gap: 10px;
+    gap: 8px;
   }
 }
 
 .ss-content {
   flex: 1;
   overflow: auto;
-  padding: 16px 20px;
-}
-
-// ==================== 订阅卡片列表（自动备份风格） ====================
-.ss-list-title {
-  font-weight: 500;
-  color: #303133;
-  margin-bottom: 12px;
+  padding: 18px 24px;
 }
 
 .config-list {
   display: flex;
   flex-direction: column;
-  gap: 16px;
+  gap: 12px;
 }
 
 .config-card {
-  border-left: 4px solid #409eff;
-  transition: all 0.3s;
+  border-left: 3px solid var(--app-primary) !important;
+  transition: border-color 0.18s ease, box-shadow 0.18s ease;
   cursor: pointer;
 
-  &.is-disabled { border-left-color: #c0c4cc; }
-  &.active { box-shadow: 0 0 0 1px #409eff inset; }
-  &:hover { transform: translateY(-2px); }
+  &.is-disabled { border-left-color: var(--app-border-strong) !important; }
+  &.active { box-shadow: 0 0 0 1px var(--app-primary) inset, var(--app-shadow-sm) !important; }
 }
 
 .config-header {
@@ -1936,38 +1933,38 @@ onUnmounted(() => {
 .config-title {
   display: flex;
   align-items: center;
-  gap: 10px;
-  margin-bottom: 8px;
+  gap: 8px;
+  margin-bottom: 6px;
   flex-wrap: wrap;
-  .direction-icon { flex-shrink: 0; color: #409eff; }
-  .config-name { font-size: 16px; font-weight: 500; color: #333; }
+  .direction-icon { flex-shrink: 0; color: var(--app-primary); }
+  .config-name { font-size: 15px; font-weight: 600; color: var(--app-text); }
 }
 .config-path {
   font-size: 12px;
-  color: #909399;
+  color: var(--app-text-muted);
   display: flex;
   flex-wrap: wrap;
   align-items: center;
   gap: 4px;
-  .dot { color: #c0c4cc; }
-  .danger-text { color: #f56c6c; }
+  .dot { color: var(--app-text-faint); }
+  .danger-text { color: var(--app-danger-strong); }
 }
 .config-actions {
   display: flex;
-  gap: 8px;
+  gap: 6px;
   flex-shrink: 0;
   flex-wrap: wrap;
 }
 
-// 进行中子任务（内联）
 .active-task-container {
-  margin-top: 16px;
-  padding-top: 16px;
-  border-top: 1px solid #ebeef5;
+  margin-top: 14px;
+  padding-top: 14px;
+  border-top: 1px solid var(--app-border-light);
 }
 .active-task-card {
-  background: #f5f7fa;
-  border-radius: 8px;
+  background: var(--app-surface-muted);
+  border: 1px solid var(--app-border-light);
+  border-radius: 10px;
   overflow: hidden;
 }
 .task-progress-header {

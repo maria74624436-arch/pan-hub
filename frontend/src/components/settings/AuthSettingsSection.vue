@@ -2,7 +2,7 @@
   <el-card class="setting-card auth-settings-card" shadow="hover" :class="{ 'is-mobile': isMobile }">
     <template #header>
       <div class="card-header">
-        <el-icon :size="20" color="#409eff">
+        <el-icon :size="19" color="#2563eb">
           <Lock />
         </el-icon>
         <span>Web 访问认证</span>

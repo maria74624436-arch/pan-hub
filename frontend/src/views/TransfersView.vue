@@ -3,8 +3,7 @@
     <!-- 顶部工具栏 -->
     <div class="toolbar">
       <div class="header-left">
-        <h2 v-if="!isMobile">转存管理</h2>
-        <el-tag :type="activeCountType" size="large">
+        <el-tag :type="activeCountType" effect="light" size="default" class="tabular-nums">
           {{ activeCount }} 个任务进行中
         </el-tag>
         <!-- 多账号过滤器 -->
@@ -12,7 +11,7 @@
             v-if="authStore.hasMultipleAccounts"
             v-model="ownerFilter"
             :counts="ownerFilterCounts"
-            size="large"
+            size="default"
             class="account-filter-slot"
         />
       </div>
@@ -22,7 +21,7 @@
             <el-icon><Share /></el-icon>
             新建转存
           </el-button>
-          <el-button type="success" @click="showShareDirectDialog = true">
+          <el-button @click="showShareDirectDialog = true">
             <el-icon><Download /></el-icon>
             分享直下
           </el-button>
@@ -41,7 +40,7 @@
           <el-button type="primary" circle @click="showTransferDialog = true">
             <el-icon><Share /></el-icon>
           </el-button>
-          <el-button type="success" circle @click="showShareDirectDialog = true">
+          <el-button circle @click="showShareDirectDialog = true">
             <el-icon><Download /></el-icon>
           </el-button>
           <el-button circle @click="refreshTasks">
@@ -128,10 +127,10 @@
             <el-progress
                 :percentage="calculateTransferProgress(task)"
                 :status="getProgressStatus(task.status)"
-                :stroke-width="8"
+                :stroke-width="6"
             >
               <template #default="{ percentage }">
-                <span class="progress-text">{{ percentage.toFixed(1) }}%</span>
+                <span class="progress-text tabular-nums">{{ percentage.toFixed(1) }}%</span>
               </template>
             </el-progress>
           </div>
@@ -666,69 +665,63 @@ onUnmounted(() => {
   height: 100%;
   display: flex;
   flex-direction: column;
-  background: #f5f5f5;
+  background: var(--app-bg);
 }
 
 .toolbar {
   display: flex;
   justify-content: space-between;
   align-items: center;
-  background: white;
-  border-bottom: 1px solid #e0e0e0;
-  padding: 16px 20px;
+  background: var(--app-surface);
+  border-bottom: 1px solid var(--app-border);
+  padding: 12px 24px;
+  gap: 12px;
+  flex-wrap: wrap;
 
   .header-left {
     display: flex;
     align-items: center;
-    gap: 20px;
-
-    h2 {
-      margin: 0;
-      font-size: 18px;
-      color: #333;
-    }
+    gap: 12px;
+    flex-wrap: wrap;
   }
 
   .header-right {
     display: flex;
-    gap: 10px;
+    gap: 8px;
+    flex-wrap: wrap;
   }
 }
 
 .task-container {
   flex: 1;
-  padding: 20px;
+  padding: 18px 24px;
   overflow: auto;
 }
 
 .task-list {
   display: flex;
   flex-direction: column;
-  gap: 15px;
+  gap: 12px;
 }
 
 .task-card {
-  transition: all 0.3s;
+  transition: border-color 0.18s ease, box-shadow 0.18s ease;
 
   &.task-active {
-    border-color: #409eff;
-    box-shadow: 0 2px 12px rgba(64, 158, 255, 0.2);
+    border-color: #93c5fd !important;
+    box-shadow: 0 0 0 1px rgba(37, 99, 235, 0.12), var(--app-shadow-sm) !important;
   }
 
   &.task-highlighted {
-    border-color: #e6a23c;
-    box-shadow: 0 2px 16px rgba(230, 162, 60, 0.35);
+    border-color: var(--app-warning) !important;
+    box-shadow: 0 0 0 2px rgba(245, 158, 11, 0.25) !important;
     animation: highlight-fade 3s ease-out;
   }
 
   @keyframes highlight-fade {
-    0% { box-shadow: 0 2px 16px rgba(230, 162, 60, 0.5); }
-    70% { box-shadow: 0 2px 16px rgba(230, 162, 60, 0.35); }
-    100% { box-shadow: none; border-color: transparent; }
-  }
-
-  &:hover {
-    transform: translateY(-2px);
+    0% { box-shadow: 0 0 0 3px rgba(245, 158, 11, 0.4); }
+    70% { box-shadow: 0 0 0 2px rgba(245, 158, 11, 0.2); }
+    100% { box-shadow: var(--app-shadow-xs); }
   }
 }
 
@@ -736,7 +729,7 @@ onUnmounted(() => {
   display: flex;
   justify-content: space-between;
   align-items: flex-start;
-  margin-bottom: 15px;
+  margin-bottom: 12px;
 }
 
 .task-info {
@@ -747,81 +740,84 @@ onUnmounted(() => {
 .task-title {
   display: flex;
   align-items: center;
-  gap: 10px;
-  margin-bottom: 8px;
+  gap: 8px;
+  margin-bottom: 5px;
+  flex-wrap: wrap;
 
   .share-icon {
     flex-shrink: 0;
-    color: #409eff;
+    color: var(--app-primary);
   }
 
   .share-url {
-    font-size: 16px;
-    font-weight: 500;
-    color: #333;
+    font-size: 15px;
+    font-weight: 600;
+    color: var(--app-text);
     white-space: nowrap;
     overflow: hidden;
     text-overflow: ellipsis;
     cursor: pointer;
 
     &:hover {
-      color: #409eff;
+      color: var(--app-primary);
     }
   }
 }
 
 .task-path {
   font-size: 12px;
-  color: #999;
-  padding-left: 30px;
+  color: var(--app-text-muted);
+  padding-left: 28px;
 
   .path-label {
-    color: #666;
+    color: var(--app-text-secondary);
     margin-right: 4px;
   }
 }
 
 .task-actions {
   display: flex;
-  gap: 8px;
+  gap: 6px;
   flex-shrink: 0;
-  margin-left: 20px;
+  margin-left: 16px;
 }
 
 .task-progress {
-  margin-bottom: 15px;
+  margin-bottom: 12px;
 
   .progress-text {
     font-size: 12px;
-    font-weight: 500;
+    font-weight: 600;
+    color: var(--app-text-secondary);
   }
 }
 
 .task-stats {
   display: flex;
-  gap: 20px;
+  gap: 18px;
   flex-wrap: wrap;
 
   .stat-item {
     display: flex;
     align-items: center;
-    gap: 6px;
-    font-size: 13px;
+    gap: 5px;
+    font-size: 12.5px;
+    font-variant-numeric: tabular-nums;
 
     .stat-label {
-      color: #666;
+      color: var(--app-text-muted);
 
       &.error {
-        color: #f56c6c;
+        color: var(--app-danger-strong);
       }
     }
 
     .stat-value {
-      color: #333;
+      color: var(--app-text);
       font-weight: 500;
 
       &.error {
-        color: #f56c6c;
+        color: var(--app-danger-strong);
       }
     }
   }
@@ -876,8 +872,8 @@ onUnmounted(() => {
 // 移动端样式
 // =====================
 .is-mobile {
-  // 移动端高度适配（减去顶部栏60px和底部导航栏56px）
-  height: calc(100vh - 60px - 56px);
+  // 移动端高度适配（减去顶部栏 56px 和底部导航栏 58px，与 MainLayout 保持一致）
+  height: calc(100vh - 56px - 58px);
 
   .toolbar {
     padding: 12px 16px;

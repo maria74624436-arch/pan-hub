@@ -3,8 +3,7 @@
     <!-- 页面标题和操作栏 -->
     <div class="page-header">
       <div class="header-left">
-        <h2 v-if="!isMobile">我的分享</h2>
-        <el-tag :type="activeCountType" size="large">
+        <el-tag :type="activeCountType" effect="light" size="default" class="tabular-nums">
           {{ total }} 条分享记录
         </el-tag>
       </div>
@@ -18,6 +17,7 @@
           <el-button
               v-if="selectedIds.length > 0"
               type="danger"
+              plain
               @click="handleBatchCancel"
           >
             <el-icon><Delete /></el-icon>
@@ -33,6 +33,7 @@
               v-if="selectedIds.length > 0"
               circle
               type="danger"
+              plain
               @click="handleBatchCancel"
           >
             <el-icon><Delete /></el-icon>
@@ -42,15 +43,15 @@
     </div>
 
     <!-- PC端表格视图 -->
+    <div v-if="!isMobile" class="share-table-card">
     <el-table
-        v-if="!isMobile"
         :data="shareList"
         v-loading="loading"
         @selection-change="handleSelectionChange"
         class="share-table"
     >
-      <el-table-column type="selection" width="50" />
-      <el-table-column label="文件" prop="typicalPath" min-width="200">
+      <el-table-column type="selection" width="48" />
+      <el-table-column label="文件" prop="typicalPath" min-width="220">
         <template #default="{ row }">
           <span class="file-name">{{ getFileName(row.typicalPath) }}</span>
         </template>
@@ -62,33 +63,38 @@
           </el-link>
         </template>
       </el-table-column>
-      <el-table-column label="浏览" prop="viewCount" width="80" align="center" />
+      <el-table-column label="浏览" prop="viewCount" width="84" align="center">
+        <template #default="{ row }">
+          <span class="tabular-nums">{{ row.viewCount }}</span>
+        </template>
+      </el-table-column>
       <el-table-column label="状态" width="100" align="center">
         <template #default="{ row }">
-          <el-tag :type="getStatusType(row.status)" size="small">
+          <el-tag :type="getStatusType(row.status)" effect="light" size="small">
             {{ getStatusText(row.status) }}
           </el-tag>
         </template>
       </el-table-column>
       <el-table-column label="过期时间" width="160">
         <template #default="{ row }">
-          {{ formatExpireTime(row) }}
+          <span class="tabular-nums">{{ formatExpireTime(row) }}</span>
         </template>
       </el-table-column>
-      <el-table-column label="操作" width="220" fixed="right">
+      <el-table-column label="操作" width="210" fixed="right" align="right">
         <template #default="{ row }">
-          <el-button size="small" @click="handleGetDetail(row)" :icon="Key">
+          <el-button size="small" type="primary" plain @click="handleGetDetail(row)" :icon="Key">
             提取码
           </el-button>
-          <el-button size="small" @click="handleCopyLink(row)" :icon="Link">
+          <el-button size="small" link @click="handleCopyLink(row)" :icon="Link">
             复制
           </el-button>
-          <el-button size="small" type="danger" @click="handleCancel(row)" :icon="Delete">
+          <el-button size="small" type="danger" link @click="handleCancel(row)" :icon="Delete">
             取消
           </el-button>
         </template>
       </el-table-column>
     </el-table>
+    </div>
 
     <!-- 移动端卡片列表 -->
     <div v-else class="share-card-list">
@@ -491,38 +497,38 @@ onBeforeUnmount(() => {
    容器样式
    ===================== */
 .shares-container {
-  padding: 20px;
   height: 100%;
   display: flex;
   flex-direction: column;
+  background: var(--app-bg);
 
   &.is-mobile {
-    padding: 12px;
+    .page-header {
+      padding: 10px 14px;
+    }
+
+    .share-card-list {
+      padding: 12px 14px;
+    }
   }
 }
 
-/* =====================
-   页面头部
-   ===================== */
 .page-header {
   display: flex;
   justify-content: space-between;
   align-items: center;
-  margin-bottom: 16px;
+  padding: 12px 24px;
+  background: var(--app-surface);
+  border-bottom: 1px solid var(--app-border);
   flex-wrap: wrap;
   gap: 12px;
+  flex-shrink: 0;
 }
 
 .header-left {
   display: flex;
   align-items: center;
   gap: 12px;
-
-  h2 {
-    margin: 0;
-    font-size: 18px;
-    font-weight: 600;
-  }
 }
 
 .header-right {
@@ -530,37 +536,48 @@ onBeforeUnmount(() => {
   gap: 8px;
 }
 
-/* =====================
-   PC端表格样式
-   ===================== */
+.share-table-card {
+  flex: 1;
+  min-height: 0;
+  margin: 16px 24px 0;
+  background: var(--app-surface);
+  border: 1px solid var(--app-border);
+  border-radius: 14px;
+  box-shadow: var(--app-shadow-xs);
+  overflow: hidden;
+  display: flex;
+  flex-direction: column;
+}
+
 .share-table {
   flex: 1;
 
   .file-name {
+    font-weight: 500;
+    color: var(--app-text);
     overflow: hidden;
     text-overflow: ellipsis;
     white-space: nowrap;
   }
 }
 
-/* =====================
-   移动端卡片列表
-   ===================== */
 .share-card-list {
   flex: 1;
   overflow-y: auto;
 }
 
 .share-card {
-  background: var(--el-bg-color);
-  border-radius: 8px;
-  padding: 12px;
-  margin-bottom: 12px;
-  box-shadow: 0 1px 3px rgba(0, 0, 0, 0.1);
-  transition: all 0.2s;
+  background: var(--app-surface);
+  border: 1px solid var(--app-border);
+  border-radius: 12px;
+  padding: 14px;
+  margin-bottom: 10px;
+  box-shadow: var(--app-shadow-xs);
+  transition: border-color 0.16s ease, box-shadow 0.16s ease;
 
   &.selected {
-    border: 2px solid var(--el-color-primary);
+    border-color: var(--app-primary);
+    box-shadow: 0 0 0 1px var(--app-primary-ring);
   }
 }
 

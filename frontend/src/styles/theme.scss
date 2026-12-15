@@ -1,0 +1,488 @@
+// ============================================================================
+// PanHub Unified Modern Design System
+// Clean, architectural Slate + Cobalt palette shared across Baidu & Quark
+//
+// 约定：全局覆盖优先改 Element Plus 组件自身的 CSS 变量（--el-card-* / --el-dialog-* 等），
+// 不使用 !important，这样各页面 scoped 样式仍能按需局部覆盖。
+// ============================================================================
+
+:root {
+  // Surfaces & Canvas
+  --app-bg: #f4f6fa;
+  --app-surface: #ffffff;
+  --app-surface-muted: #f8fafc;
+  --app-surface-subtle: #f1f5f9;
+  --app-surface-hover: #f1f5fe;
+
+  // Borders
+  --app-border: #e2e8f0;
+  --app-border-light: #edf1f7;
+  --app-border-strong: #cbd5e1;
+
+  // Brand Primary (Crisp Cobalt Blue)
+  --app-primary: #2563eb;
+  --app-primary-hover: #1d4ed8;
+  --app-primary-soft: #eff6ff;
+  --app-primary-soft-hover: #dbeafe;
+  --app-primary-ring: rgba(37, 99, 235, 0.14);
+
+  // Semantic Accents
+  --app-success: #10b981;
+  --app-success-strong: #059669;
+  --app-success-soft: #ecfdf5;
+  --app-warning: #f59e0b;
+  --app-warning-strong: #d97706;
+  --app-warning-soft: #fffbeb;
+  --app-danger: #ef4444;
+  --app-danger-strong: #dc2626;
+  --app-danger-soft: #fef2f2;
+  --app-purple: #7c3aed;
+  --app-purple-soft: #f5f3ff;
+
+  // Ink / Typography
+  --app-text: #0f172a;
+  --app-text-secondary: #475569;
+  --app-text-muted: #94a3b8;
+  --app-text-faint: #cbd5e1;
+
+  // Geometry
+  --app-radius-xs: 6px;
+  --app-radius-sm: 8px;
+  --app-radius-md: 12px;
+  --app-radius-lg: 16px;
+  --app-radius-xl: 20px;
+  --app-radius-full: 9999px;
+
+  // Elevation Shadows
+  --app-shadow-xs: 0 1px 2px rgba(15, 23, 42, 0.04);
+  --app-shadow-sm: 0 1px 3px rgba(15, 23, 42, 0.05), 0 1px 2px rgba(15, 23, 42, 0.03);
+  --app-shadow-md: 0 8px 24px -4px rgba(15, 23, 42, 0.08), 0 2px 6px -1px rgba(15, 23, 42, 0.04);
+  --app-shadow-lg: 0 20px 48px -12px rgba(15, 23, 42, 0.14), 0 4px 12px -2px rgba(15, 23, 42, 0.05);
+
+  // Typography
+  // 只用系统字体（不引入网络字体，内网/离线部署也一致）：
+  // 西文优先各平台 UI 字体（macOS SF / Windows Segoe UI / Linux Roboto），中文再回落到对应 CJK 字体。
+  --app-font-sans: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, 'PingFang SC',
+    'Hiragino Sans GB', 'Microsoft YaHei', 'Noto Sans SC', sans-serif;
+  --app-font-mono: 'SFMono-Regular', Menlo, Monaco, Consolas, 'Liberation Mono', monospace;
+
+  // Element Plus Global Token Overrides
+  --el-color-primary: #2563eb;
+  --el-color-primary-light-3: #60a5fa;
+  --el-color-primary-light-5: #93c5fd;
+  --el-color-primary-light-7: #bfdbfe;
+  --el-color-primary-light-8: #dbeafe;
+  --el-color-primary-light-9: #eff6ff;
+  --el-color-primary-dark-2: #1d4ed8;
+
+  --el-color-success: #10b981;
+  --el-color-success-light-3: #34d399;
+  --el-color-success-light-5: #6ee7b7;
+  --el-color-success-light-7: #a7f3d0;
+  --el-color-success-light-8: #d1fae5;
+  --el-color-success-light-9: #ecfdf5;
+  --el-color-success-dark-2: #059669;
+
+  --el-color-warning: #f59e0b;
+  --el-color-warning-light-3: #fbbf24;
+  --el-color-warning-light-5: #fcd34d;
+  --el-color-warning-light-7: #fde68a;
+  --el-color-warning-light-8: #fef3c7;
+  --el-color-warning-light-9: #fffbeb;
+  --el-color-warning-dark-2: #d97706;
+
+  --el-color-danger: #ef4444;
+  --el-color-danger-light-3: #f87171;
+  --el-color-danger-light-5: #fca5a5;
+  --el-color-danger-light-7: #fecaca;
+  --el-color-danger-light-8: #fee2e2;
+  --el-color-danger-light-9: #fef2f2;
+  --el-color-danger-dark-2: #dc2626;
+
+  --el-color-info: #64748b;
+  --el-color-info-light-9: #f1f5f9;
+
+  --el-text-color-primary: #0f172a;
+  --el-text-color-regular: #334155;
+  --el-text-color-secondary: #64748b;
+  --el-text-color-placeholder: #94a3b8;
+  --el-text-color-disabled: #cbd5e1;
+
+  --el-border-color: #e2e8f0;
+  --el-border-color-light: #e8eef5;
+  --el-border-color-lighter: #edf1f7;
+  --el-border-color-extra-light: #f4f6fa;
+  --el-border-color-hover: #cbd5e1;
+
+  --el-fill-color: #f1f5f9;
+  --el-fill-color-light: #f8fafc;
+  --el-fill-color-lighter: #fafbfd;
+  --el-fill-color-blank: #ffffff;
+
+  --el-bg-color: #ffffff;
+  --el-bg-color-page: #f4f6fa;
+  --el-bg-color-overlay: #ffffff;
+
+  --el-border-radius-base: 8px;
+  --el-border-radius-small: 6px;
+  --el-border-radius-round: 9999px;
+
+  --el-box-shadow: var(--app-shadow-md);
+  --el-box-shadow-light: var(--app-shadow-sm);
+  --el-box-shadow-lighter: var(--app-shadow-xs);
+
+  --el-font-family: var(--app-font-sans);
+}
+
+// ============================================================================
+// Utility Classes
+// ============================================================================
+
+.tabular-nums {
+  font-variant-numeric: tabular-nums;
+}
+
+// ============================================================================
+// Global Element Plus Visual Polish
+// ============================================================================
+
+// Buttons
+.el-button {
+  font-weight: 500;
+  letter-spacing: -0.005em;
+  transition:
+    background-color 0.16s ease,
+    border-color 0.16s ease,
+    color 0.16s ease,
+    box-shadow 0.16s ease,
+    transform 0.12s ease;
+
+  &.el-button--default:not(.is-text):not(.is-link):not(.is-plain) {
+    background-color: var(--app-surface);
+    border-color: var(--app-border);
+    color: var(--app-text-secondary);
+    box-shadow: var(--app-shadow-xs);
+
+    &:hover:not(.is-disabled) {
+      background-color: var(--app-surface-muted);
+      border-color: var(--app-border-strong);
+      color: var(--app-text);
+    }
+
+    &:active:not(.is-disabled) {
+      background-color: var(--app-surface-subtle);
+    }
+  }
+
+  // 图标写在默认插槽里（<el-icon/> 文字）时，Element Plus 只给 icon 属性生成的图标留间距，
+  // 插槽内图标会紧贴文字。用 gap 统一补上；el-icon--left/right 自带的外边距去掉，避免叠加。
+  > span {
+    gap: 6px;
+
+    > .el-icon--left,
+    > .el-icon--right {
+      margin: 0;
+    }
+  }
+
+  &.el-button--primary:not(.is-plain):not(.is-text):not(.is-link) {
+    box-shadow: 0 1px 2px rgba(37, 99, 235, 0.24), inset 0 1px 0 rgba(255, 255, 255, 0.14);
+
+    &:hover:not(.is-disabled) {
+      box-shadow: 0 4px 12px rgba(37, 99, 235, 0.28), inset 0 1px 0 rgba(255, 255, 255, 0.16);
+    }
+  }
+}
+
+// Cards（shadow="never" 时保持无阴影，尊重组件属性）
+.el-card {
+  --el-card-border-radius: var(--app-radius-md);
+  --el-card-border-color: var(--app-border);
+  --el-card-bg-color: var(--app-surface);
+  transition: border-color 0.18s ease, box-shadow 0.18s ease;
+
+  &.is-always-shadow {
+    box-shadow: var(--app-shadow-xs);
+  }
+
+  &.is-hover-shadow:hover,
+  &.is-hover-shadow:focus {
+    box-shadow: var(--app-shadow-md);
+    --el-card-border-color: var(--app-border-strong);
+  }
+
+  .el-card__header {
+    padding: 16px 20px;
+    border-bottom: 1px solid var(--app-border-light);
+  }
+
+  .el-card__body {
+    padding: 18px 20px;
+  }
+}
+
+// Dialogs
+// 全屏对话框沿用 Element Plus 的 .is-fullscreen { border-radius: 0 }
+.el-dialog {
+  --el-dialog-border-radius: var(--app-radius-lg);
+  --el-dialog-box-shadow: var(--app-shadow-lg);
+  overflow: hidden;
+  border: 1px solid var(--app-border);
+  padding: 0;
+
+  .el-dialog__header {
+    padding: 18px 24px 14px;
+    margin-right: 0;
+    border-bottom: 1px solid var(--app-border-light);
+    background: var(--app-surface);
+
+    .el-dialog__title {
+      font-size: 16px;
+      font-weight: 600;
+      color: var(--app-text);
+      letter-spacing: -0.01em;
+    }
+
+    // 关闭按钮占据右侧 16~48px，标题需让出空间（选择器权重高于 mobile.scss 的移动端 padding）
+    &.show-close {
+      padding-right: 56px;
+    }
+
+    .el-dialog__headerbtn {
+      top: 14px;
+      right: 16px;
+      width: 32px;
+      height: 32px;
+      border-radius: 8px;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      transition: background-color 0.15s ease, color 0.15s ease;
+
+      &:hover {
+        background: var(--app-surface-subtle);
+      }
+    }
+  }
+
+  .el-dialog__body {
+    padding: 20px 24px;
+    color: var(--app-text-secondary);
+  }
+
+  .el-dialog__footer {
+    padding: 14px 24px 16px;
+    border-top: 1px solid var(--app-border-light);
+    background: var(--app-surface-muted);
+  }
+}
+
+// MessageBox
+.el-message-box {
+  --el-messagebox-border-radius: var(--app-radius-lg);
+  --el-messagebox-box-shadow: var(--app-shadow-lg);
+  --el-messagebox-padding-primary: 20px;
+  border: 1px solid var(--app-border);
+
+  .el-message-box__title {
+    font-weight: 600;
+    color: var(--app-text);
+  }
+}
+
+// Tables
+.el-table {
+  --el-table-border-color: var(--app-border-light);
+  --el-table-header-bg-color: var(--app-surface-muted);
+  --el-table-row-hover-bg-color: var(--app-surface-hover);
+  --el-table-header-text-color: var(--app-text-secondary);
+  --el-table-text-color: var(--app-text);
+
+  font-size: 13.5px;
+
+  th.el-table__cell {
+    font-weight: 600;
+    font-size: 12px;
+    letter-spacing: 0.02em;
+    padding: 11px 0;
+  }
+
+  td.el-table__cell {
+    padding: 11px 0;
+    transition: background-color 0.12s ease;
+  }
+
+  &::before {
+    background-color: var(--app-border-light);
+  }
+}
+
+// Inputs & Selects
+// 聚焦光环不加 !important：表单校验失败（.is-error）和各组件自定义的
+// 红框 / 无边框输入框（权重更高）需要能覆盖它。
+.el-input__wrapper,
+.el-select__wrapper,
+.el-textarea__inner {
+  border-radius: var(--app-radius-sm);
+  transition: box-shadow 0.16s ease, border-color 0.16s ease, background-color 0.16s ease;
+}
+
+.el-input__wrapper.is-focus,
+.el-select__wrapper.is-focus,
+.el-select__wrapper.is-focused,
+.el-textarea__inner:focus {
+  box-shadow: 0 0 0 1px var(--app-primary) inset, 0 0 0 3px var(--app-primary-ring);
+}
+
+// Segmented Control look for Radio Button Groups
+.el-radio-group {
+  &:has(.el-radio-button) {
+    background: var(--app-surface-subtle);
+    padding: 3px;
+    border-radius: 10px;
+    gap: 2px;
+    display: inline-flex;
+    align-items: center;
+    border: 1px solid var(--app-border-light);
+
+    .el-radio-button {
+      .el-radio-button__inner {
+        border: none;
+        border-radius: 7px;
+        background: transparent;
+        color: var(--app-text-secondary);
+        font-weight: 500;
+        box-shadow: none;
+        padding: 6px 12px;
+        transition: background-color 0.16s ease, color 0.16s ease, box-shadow 0.16s ease;
+
+        &:hover {
+          color: var(--app-text);
+        }
+      }
+
+      &.is-active .el-radio-button__inner {
+        background: var(--app-surface);
+        color: var(--app-primary);
+        font-weight: 600;
+        // 唯一保留的 !important：Element Plus 对 :first-child 写了 box-shadow: none!important
+        box-shadow: 0 1px 3px rgba(15, 23, 42, 0.08), 0 1px 1px rgba(15, 23, 42, 0.04) !important;
+      }
+    }
+  }
+}
+
+// Tags
+.el-tag {
+  border-radius: var(--app-radius-xs);
+  font-weight: 500;
+  letter-spacing: -0.005em;
+}
+
+// Alerts
+.el-alert {
+  --el-alert-border-radius-base: 10px;
+  border: 1px solid transparent;
+
+  &.el-alert--info {
+    background-color: var(--app-primary-soft);
+    border-color: #dbeafe;
+    color: #1e40af;
+
+    .el-alert__title,
+    .el-alert__icon {
+      color: #1d4ed8;
+    }
+  }
+
+  &.el-alert--success {
+    background-color: var(--app-success-soft);
+    border-color: #d1fae5;
+  }
+
+  &.el-alert--warning {
+    background-color: var(--app-warning-soft);
+    border-color: #fde68a;
+  }
+
+  &.el-alert--error {
+    background-color: var(--app-danger-soft);
+    border-color: #fecaca;
+  }
+}
+
+// Dropdown Menus & Popovers
+.el-dropdown__popper.el-popper,
+.el-select__popper.el-popper,
+.el-popover.el-popper {
+  border-radius: var(--app-radius-md);
+  border: 1px solid var(--app-border);
+  box-shadow: var(--app-shadow-md);
+}
+
+.el-dropdown-menu {
+  padding: 6px;
+  border-radius: var(--app-radius-md);
+
+  .el-dropdown-menu__item {
+    border-radius: 7px;
+    padding: 7px 12px;
+    font-size: 13.5px;
+    color: var(--app-text-secondary);
+    transition: background-color 0.12s ease, color 0.12s ease;
+
+    &:hover:not(.is-disabled) {
+      background-color: var(--app-primary-soft);
+      color: var(--app-primary);
+    }
+  }
+
+  .el-dropdown-menu__item--divided {
+    margin-top: 6px;
+    border-top-color: var(--app-border-light);
+  }
+}
+
+// Progress Bars
+.el-progress-bar__outer {
+  background-color: #e2e8f0;
+  border-radius: var(--app-radius-full);
+}
+
+.el-progress-bar__inner {
+  border-radius: var(--app-radius-full);
+}
+
+// Notifications & Messages
+.el-message {
+  border-radius: 10px;
+  box-shadow: var(--app-shadow-md);
+}
+
+.el-notification {
+  --el-notification-radius: 14px;
+  --el-notification-shadow: var(--app-shadow-lg);
+  --el-notification-border-color: var(--app-border);
+}
+
+// Empty State
+.el-empty {
+  padding: 40px 20px;
+
+  .el-empty__description p {
+    color: var(--app-text-muted);
+    font-size: 13.5px;
+  }
+}
+
+// File Icon Badge (shared across FilesView, LocalFilesView, Task Cards)
+.file-icon-badge {
+  width: 34px;
+  height: 34px;
+  border-radius: 9px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+  transition: transform 0.15s ease;
+}

@@ -3,8 +3,7 @@
     <!-- 顶部工具栏 -->
     <div class="toolbar">
       <div class="header-left">
-        <h2 v-if="!isMobile">下载管理</h2>
-        <el-tag :type="activeCountType" size="large">
+        <el-tag :type="activeCountType" effect="light" size="default" class="status-pill tabular-nums">
           {{ activeCount }} 个任务进行中
         </el-tag>
         <!-- 多账号过滤器 -->
@@ -12,7 +11,7 @@
             v-if="authStore.hasMultipleAccounts"
             v-model="ownerFilter"
             :counts="ownerFilterCounts"
-            size="large"
+            size="default"
             class="account-filter-slot"
         />
       </div>
@@ -202,6 +201,7 @@
               <el-button
                   size="small"
                   type="danger"
+                  plain
                   :disabled="deletingIds.has(item.id!)"
                   :loading="deletingIds.has(item.id!)"
                   @click="handleDelete(item)"
@@ -236,10 +236,10 @@
             <el-progress
                 :percentage="Math.min(100, Math.max(0, ((item.downloaded_size || 0) + (item.skipped_size || 0)) / (item.total_size || 1) * 100))"
                 :status="getProgressStatus(item.status!)"
-                :stroke-width="8"
+                :stroke-width="6"
             >
               <template #default="{ percentage }">
-                <span class="progress-text">{{ percentage.toFixed(1) }}%</span>
+                <span class="progress-text tabular-nums">{{ percentage.toFixed(1) }}%</span>
               </template>
             </el-progress>
           </div>
@@ -1938,33 +1938,30 @@ onUnmounted(() => {
   height: 100%;
   display: flex;
   flex-direction: column;
-  background: #f5f5f5;
+  background: var(--app-bg);
 }
 
 .toolbar {
   display: flex;
   justify-content: space-between;
   align-items: center;
-  background: white;
-  border-bottom: 1px solid #e0e0e0;
-  padding: 16px 20px;
+  background: var(--app-surface);
+  border-bottom: 1px solid var(--app-border-light);
+  padding: 12px 24px;
+  gap: 12px;
+  flex-wrap: wrap;
 
   .header-left {
     display: flex;
     align-items: center;
-    gap: 20px;
-
-    h2 {
-      margin: 0;
-      font-size: 18px;
-      color: #333;
-    }
+    gap: 12px;
+    flex-wrap: wrap;
   }
 
   .header-right {
     display: flex;
     align-items: center;
-    gap: 10px;
+    gap: 8px;
   }
 
   .sort-control {
@@ -1973,91 +1970,87 @@ onUnmounted(() => {
     gap: 6px;
 
     .sort-select {
-      width: 110px;
+      width: 112px;
     }
   }
 }
 
-// 移动端：排序下拉收窄
 .downloads-container.is-mobile .toolbar .sort-control .sort-select {
   width: 92px;
 }
 
 .status-filter-bar {
-  background: white;
-  border-bottom: 1px solid #e0e0e0;
-  padding: 10px 20px;
+  background: var(--app-surface);
+  border-bottom: 1px solid var(--app-border);
+  padding: 10px 24px;
   overflow-x: auto;
   white-space: nowrap;
 
   .status-count {
     display: inline-block;
-    margin-left: 4px;
-    padding: 0 5px;
-    border-radius: 8px;
+    margin-left: 5px;
+    padding: 0 6px;
+    border-radius: 999px;
     font-size: 11px;
     line-height: 16px;
-    background: rgba(0, 0, 0, 0.06);
+    font-variant-numeric: tabular-nums;
+    background: rgba(15, 23, 42, 0.06);
     color: inherit;
   }
 }
 
 .downloads-container.is-mobile .status-filter-bar {
-  padding: 8px 12px;
+  padding: 8px 14px;
 }
 
 .task-container {
   flex: 1;
-  padding: 20px;
+  padding: 18px 24px;
   overflow: auto;
 }
 
 .task-list {
   display: flex;
   flex-direction: column;
-  gap: 15px;
+  gap: 12px;
 }
 
 .task-card {
-  transition: all 0.3s;
+  transition: border-color 0.18s ease, box-shadow 0.18s ease;
 
   &.task-active {
-    border-color: #409eff;
-    box-shadow: 0 2px 12px rgba(64, 158, 255, 0.2);
+    border-color: #93c5fd !important;
+    box-shadow: 0 0 0 1px rgba(37, 99, 235, 0.12), var(--app-shadow-sm) !important;
   }
 
   &.is-folder {
-    border-left: 4px solid #67c23a;
+    border-left: 3px solid var(--app-success) !important;
   }
 
   &.task-highlighted {
-    border-color: #e6a23c;
-    box-shadow: 0 2px 16px rgba(230, 162, 60, 0.35);
+    border-color: var(--app-warning) !important;
+    box-shadow: 0 0 0 2px rgba(245, 158, 11, 0.25) !important;
     animation: highlight-fade 3s ease-out;
   }
 
   @keyframes highlight-fade {
-    0% { box-shadow: 0 2px 16px rgba(230, 162, 60, 0.5); }
-    70% { box-shadow: 0 2px 16px rgba(230, 162, 60, 0.35); }
-    100% { box-shadow: none; border-color: transparent; }
-  }
-
-  &:hover {
-    transform: translateY(-2px);
+    0% { box-shadow: 0 0 0 3px rgba(245, 158, 11, 0.4); }
+    70% { box-shadow: 0 0 0 2px rgba(245, 158, 11, 0.2); }
+    100% { box-shadow: var(--app-shadow-xs); }
   }
 }
 
 .scanning-hint {
-  color: #909399;
+  color: var(--app-text-muted);
   font-size: 12px;
-  margin-left: 8px;
+  margin-left: 4px;
 }
 
 .task-header {
   display: flex;
   justify-content: space-between;
   align-items: flex-start;
-  margin-bottom: 15px;
+  margin-bottom: 12px;
 }
 
 .task-info {
@@ -2068,18 +2061,19 @@ onUnmounted(() => {
 .task-title {
   display: flex;
   align-items: center;
-  gap: 10px;
-  margin-bottom: 8px;
+  gap: 8px;
+  margin-bottom: 5px;
+  flex-wrap: wrap;
 
   .file-icon {
     flex-shrink: 0;
-    color: #409eff;
+    color: var(--app-primary);
   }
 
   .filename {
-    font-size: 16px;
-    font-weight: 500;
-    color: #333;
+    font-size: 15px;
+    font-weight: 600;
+    color: var(--app-text);
     white-space: nowrap;
     overflow: hidden;
     text-overflow: ellipsis;
@@ -2088,59 +2082,61 @@ onUnmounted(() => {
 
 .task-path {
   font-size: 12px;
-  color: #999;
+  color: var(--app-text-muted);
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
-  padding-left: 30px;
+  padding-left: 28px;
 }
 
 .task-actions {
   display: flex;
-  gap: 8px;
+  gap: 6px;
   flex-shrink: 0;
-  margin-left: 20px;
+  margin-left: 16px;
 }
 
 .task-progress {
-  margin-bottom: 15px;
+  margin-bottom: 12px;
 
   .progress-text {
     font-size: 12px;
-    font-weight: 500;
+    font-weight: 600;
+    color: var(--app-text-secondary);
   }
 }
 
 .task-stats {
   display: flex;
-  gap: 20px;
+  gap: 18px;
   flex-wrap: wrap;
 
   .stat-item {
     display: flex;
     align-items: center;
-    gap: 6px;
-    font-size: 13px;
+    gap: 5px;
+    font-size: 12.5px;
+    font-variant-numeric: tabular-nums;
 
     .stat-label {
-      color: #666;
+      color: var(--app-text-muted);
 
       &.error {
-        color: #f56c6c;
+        color: var(--app-danger-strong);
       }
     }
 
     .stat-value {
-      color: #333;
+      color: var(--app-text);
       font-weight: 500;
 
       &.speed {
-        color: #67c23a;
+        color: var(--app-success-strong);
         font-weight: 600;
       }
 
       &.error {
-        color: #f56c6c;
+        color: var(--app-danger-strong);
       }
     }
   }
@@ -2150,22 +2146,21 @@ onUnmounted(() => {
   font-size: 12px !important;
 }
 
-// =====================
-// 解密进度样式
-// =====================
 .decrypt-progress {
-  margin-bottom: 15px;
-  padding: 10px;
-  background: #fdf6ec;
-  border-radius: 4px;
+  margin-bottom: 12px;
+  padding: 10px 12px;
+  background: var(--app-warning-soft);
+  border: 1px solid #fde68a;
+  border-radius: 9px;
 
   .decrypt-header {
     display: flex;
     align-items: center;
     gap: 8px;
     margin-bottom: 8px;
-    color: #e6a23c;
+    color: var(--app-warning-strong);
     font-size: 13px;
+    font-weight: 500;
 
     .decrypt-icon {
       animation: pulse 1.5s infinite;
@@ -2174,7 +2169,7 @@ onUnmounted(() => {
 
   .progress-text {
     font-size: 12px;
-    font-weight: 500;
+    font-weight: 600;
   }
 }
 
@@ -2183,49 +2178,50 @@ onUnmounted(() => {
   50% { opacity: 0.5; }
 }
 
-// 文件夹详情弹窗样式
 .folder-detail {
   .folder-stats {
     display: grid;
     grid-template-columns: repeat(4, 1fr);
-    gap: 16px;
-    margin-bottom: 20px;
+    gap: 12px;
+    margin-bottom: 18px;
 
     .stat-card {
-      background: #f5f7fa;
-      border-radius: 8px;
-      padding: 16px;
+      background: var(--app-surface-muted);
+      border: 1px solid var(--app-border-light);
+      border-radius: 10px;
+      padding: 14px;
       text-align: center;
 
       .stat-label {
         font-size: 12px;
-        color: #909399;
-        margin-bottom: 8px;
+        color: var(--app-text-muted);
+        margin-bottom: 6px;
       }
 
       .stat-value {
-        font-size: 24px;
-        font-weight: 600;
-        color: #303133;
+        font-size: 22px;
+        font-weight: 700;
+        font-variant-numeric: tabular-nums;
+        color: var(--app-text);
 
         &.success {
-          color: #67c23a;
+          color: var(--app-success-strong);
         }
 
         &.primary {
-          color: #409eff;
+          color: var(--app-primary);
         }
 
         &.info {
-          color: #909399;
+          color: var(--app-text-muted);
         }
 
         &.warning {
-          color: #e6a23c;
+          color: var(--app-warning-strong);
         }
 
         &.danger {
-          color: #f56c6c;
+          color: var(--app-danger-strong);
         }
       }
     }

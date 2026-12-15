@@ -3,8 +3,8 @@
     <div class="login-card">
       <!-- Logo 和标题 -->
       <div class="header">
-        <div class="logo">
-          <el-icon :size="isMobile ? 40 : 48" color="#409eff">
+        <div class="logo-badge">
+          <el-icon :size="isMobile ? 22 : 26">
             <Lock />
           </el-icon>
         </div>
@@ -453,65 +453,84 @@ onUnmounted(() => {
   justify-content: center;
   align-items: center;
   min-height: 100vh;
-  background: linear-gradient(135deg, #667eea 0%, #764ba2 100%);
   padding: 20px;
+  background-color: #f4f7fb;
+  background-image:
+    radial-gradient(at 18% 20%, rgba(37, 99, 235, 0.13) 0px, transparent 50%),
+    radial-gradient(at 85% 18%, rgba(124, 58, 237, 0.09) 0px, transparent 48%),
+    radial-gradient(at 70% 86%, rgba(14, 165, 233, 0.09) 0px, transparent 48%),
+    radial-gradient(rgba(148, 163, 184, 0.22) 1px, transparent 1px);
+  background-size: 100% 100%, 100% 100%, 100% 100%, 24px 24px;
 }
 
 .login-card {
   width: 100%;
-  max-width: 420px;
-  padding: 40px;
-  background: white;
-  border-radius: 16px;
-  box-shadow: 0 20px 60px rgba(0, 0, 0, 0.3);
+  max-width: 416px;
+  padding: 36px 36px 28px;
+  background: rgba(255, 255, 255, 0.96);
+  backdrop-filter: blur(16px);
+  -webkit-backdrop-filter: blur(16px);
+  border: 1px solid rgba(226, 232, 240, 0.95);
+  border-radius: 20px;
+  box-shadow:
+    0 24px 64px -16px rgba(15, 23, 42, 0.12),
+    0 4px 16px -4px rgba(15, 23, 42, 0.05);
 }
 
 .header {
   text-align: center;
-  margin-bottom: 32px;
+  margin-bottom: 28px;
 
-  .logo {
-    margin-bottom: 16px;
+  .logo-badge {
+    width: 52px;
+    height: 52px;
+    margin: 0 auto 16px;
+    border-radius: 15px;
+    background: linear-gradient(135deg, #3b82f6 0%, #1d4ed8 100%);
+    color: #ffffff;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    box-shadow: 0 8px 20px rgba(37, 99, 235, 0.28);
   }
 
   h1 {
-    margin: 0 0 8px 0;
-    font-size: 24px;
-    font-weight: 600;
-    color: #333;
+    margin: 0 0 6px 0;
+    font-size: 22px;
+    font-weight: 700;
+    color: var(--app-text);
+    letter-spacing: -0.02em;
   }
 
   .subtitle {
     margin: 0;
-    font-size: 14px;
-    color: #999;
-    transition: all 0.3s ease;
+    font-size: 13.5px;
+    color: var(--app-text-muted);
+    transition: all 0.2s ease;
   }
 }
 
 .login-form {
   .form-step {
-    margin-bottom: 20px;
+    margin-bottom: 16px;
   }
 
   .back-link {
-    margin-bottom: 16px;
+    margin-bottom: 14px;
 
     .el-button {
       padding: 0;
-      font-size: 14px;
-
-      .el-icon {
-        margin-right: 4px;
-      }
+      font-size: 13.5px;
     }
   }
 
   .submit-btn {
     width: 100%;
-    margin-top: 8px;
+    margin-top: 6px;
     height: 44px;
-    font-size: 16px;
+    font-size: 15px;
+    font-weight: 600;
+    border-radius: 10px;
   }
 
   .recovery-link {
@@ -519,11 +538,7 @@ onUnmounted(() => {
     margin-top: 16px;
 
     .el-button {
-      font-size: 14px;
-
-      .el-icon {
-        margin-right: 4px;
-      }
+      font-size: 13.5px;
     }
   }
 
@@ -539,9 +554,9 @@ onUnmounted(() => {
 
 .recovery-hint {
   margin: 0 0 16px 0;
-  font-size: 14px;
-  color: #666;
-  line-height: 1.5;
+  font-size: 13.5px;
+  color: var(--app-text-secondary);
+  line-height: 1.55;
 }
 
 .recovery-drawer-content {
@@ -559,10 +574,12 @@ onUnmounted(() => {
 }
 
 .footer {
-  margin-top: 32px;
+  margin-top: 28px;
+  padding-top: 16px;
+  border-top: 1px solid var(--app-border-light);
   text-align: center;
   font-size: 12px;
-  color: #999;
+  color: var(--app-text-muted);
 
   p {
     margin: 0;
@@ -572,7 +589,7 @@ onUnmounted(() => {
 /* 过渡动画 */
 .fade-enter-active,
 .fade-leave-active {
-  transition: opacity 0.3s ease;
+  transition: opacity 0.25s ease;
 }
 
 .fade-enter-from,
@@ -585,16 +602,16 @@ onUnmounted(() => {
   .web-login-container {
     padding: 16px;
     align-items: flex-start;
-    padding-top: 60px;
+    padding-top: 56px;
   }
 
   .login-card {
-    padding: 24px 20px;
-    border-radius: 12px;
+    padding: 26px 20px 22px;
+    border-radius: 16px;
   }
 
   .header {
-    margin-bottom: 24px;
+    margin-bottom: 22px;
 
     h1 {
       font-size: 20px;
@@ -607,56 +624,36 @@ onUnmounted(() => {
 
   .login-form {
     .submit-btn {
-      height: 48px;
-      font-size: 16px;
+      height: 46px;
+      font-size: 15px;
     }
 
-    /* 增大输入框触摸区域 */
     :deep(.el-input__wrapper) {
-      padding: 8px 12px;
+      padding: 6px 12px;
     }
 
     :deep(.el-input__inner) {
-      font-size: 16px; /* 防止 iOS 自动缩放 */
+      font-size: 16px;
       height: 28px;
     }
   }
 
   .recovery-link {
-    margin-top: 20px;
-
-    .el-button {
-      font-size: 15px;
-      padding: 8px 0;
-    }
+    margin-top: 18px;
   }
 }
 
-/* 小屏幕手机适配 */
 @media (max-width: 375px) {
   .web-login-container {
     padding: 12px;
-    padding-top: 40px;
+    padding-top: 36px;
   }
 
   .login-card {
-    padding: 20px 16px;
-  }
-
-  .header {
-    margin-bottom: 20px;
-
-    h1 {
-      font-size: 18px;
-    }
-
-    .subtitle {
-      font-size: 12px;
-    }
+    padding: 22px 16px;
   }
 }
 
-/* 横屏适配 */
 @media (max-width: 768px) and (orientation: landscape) {
   .web-login-container {
     padding-top: 20px;
@@ -666,47 +663,25 @@ onUnmounted(() => {
 
   .login-card {
     padding: 20px 24px;
-    max-width: 480px;
-  }
-
-  .header {
-    margin-bottom: 16px;
-
-    .logo {
-      margin-bottom: 8px;
-    }
-  }
-
-  .footer {
-    margin-top: 16px;
+    max-width: 460px;
   }
 }
 
-/* 触摸友好的交互 */
 @media (hover: none) and (pointer: coarse) {
   .login-form {
     .submit-btn {
-      /* 增大按钮触摸区域 */
-      min-height: 48px;
+      min-height: 46px;
     }
 
     .recovery-link .el-button {
-      /* 增大链接触摸区域 */
-      padding: 12px 16px;
-      margin: -8px -16px;
+      padding: 10px 16px;
+      margin: -6px -16px;
     }
 
     .back-link .el-button {
       padding: 8px 12px;
       margin: -4px -12px;
     }
-  }
-}
-
-/* 深色模式支持（可选） */
-@media (prefers-color-scheme: dark) {
-  .web-login-container {
-    background: linear-gradient(135deg, #1a1a2e 0%, #16213e 100%);
   }
 }
 </style>

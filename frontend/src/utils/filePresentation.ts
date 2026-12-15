@@ -1,3 +1,7 @@
+import type { Component } from 'vue'
+import { Box, Document, Folder, Headset, Picture, Tickets, VideoPlay } from '@element-plus/icons-vue'
+
+// 文件类型 → 图标/配色。百度与夸克页面共用，保证两端文件列表视觉一致。
 export type FileCategory =
   | 'folder'
   | 'video'
@@ -66,4 +70,28 @@ export function getFileVisual(filename: string, isDir: boolean): FileVisual {
 export function formatStoragePercent(used?: number | null, total?: number | null): number {
   if (used == null || total == null || total <= 0) return 0
   return Math.min(100, Math.max(0, Math.round((used / total) * 1000) / 10))
+}
+
+const ICON_COMPONENTS: Record<string, Component> = {
+  Folder,
+  VideoPlay,
+  Picture,
+  Headset,
+  Box,
+  Document,
+  Tickets,
+}
+
+/** 文件类型对应的图标组件 */
+export function getFileIcon(visual: FileVisual): Component {
+  return ICON_COMPONENTS[visual.icon] || Document
+}
+
+/** 文件图标徽章：图标组件 + 底色/前景色样式，供 .file-icon-badge 使用 */
+export function getFileBadge(filename: string, isDir: boolean): { icon: Component; style: Record<string, string> } {
+  const visual = getFileVisual(filename, isDir)
+  return {
+    icon: getFileIcon(visual),
+    style: { backgroundColor: visual.bg, color: visual.color },
+  }
 }

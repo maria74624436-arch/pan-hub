@@ -2,7 +2,7 @@
   <div class="quark-shell">
     <!-- Desktop Sidebar -->
     <aside class="quark-sidebar">
-      <div class="brand" @click="router.push('/quark/files')">
+      <router-link to="/quark/files" class="brand" aria-label="夸克网盘首页">
         <div class="brand-icon" aria-hidden="true">
           <svg viewBox="0 0 32 32" width="22" height="22" fill="none">
             <rect x="2" y="2" width="28" height="28" rx="9" fill="url(#quarkBrandGrad)" />
@@ -20,11 +20,24 @@
           </svg>
         </div>
         <div class="brand-text">
-          <span class="brand-title">夸克网盘</span>
-          <span class="brand-sub">原生高速客户端</span>
+          <span class="brand-title">PanHub</span>
+          <span class="brand-sub">夸克网盘 · 高速工作台</span>
         </div>
+      </router-link>
+
+      <!-- 网盘切换器（与百度端完全一致的对称体验） -->
+      <div class="provider-switcher">
+        <button type="button" class="provider-tab" @click="router.push('/files')">
+          <span class="provider-dot provider-dot--baidu" />
+          <span>百度网盘</span>
+        </button>
+        <button type="button" class="provider-tab is-active" aria-current="page">
+          <span class="provider-dot provider-dot--quark" />
+          <span>夸克网盘</span>
+        </button>
       </div>
 
+      <div class="nav-group-label">工作空间</div>
       <nav class="nav-list" aria-label="主导航">
         <router-link
           v-for="item in navItems"
@@ -47,11 +60,6 @@
           >
             {{ liveFailedCount }}
           </span>
-        </router-link>
-        <!-- 切换到百度网盘 -->
-        <router-link to="/files" class="nav-item">
-          <el-icon class="nav-icon" :size="18"><Switch /></el-icon>
-          <span class="nav-label">百度网盘</span>
         </router-link>
       </nav>
 
@@ -185,7 +193,7 @@ import { accountContextVersion } from './context'
 import { accountStateText, membershipLabel, useQuarkAccountStore } from './account'
 import { listDownloads } from './api'
 import { formatFileSize, formatSpeed } from '@/api/utils'
-import { formatStoragePercent } from './filePresentation'
+import { formatStoragePercent } from '@/utils/filePresentation'
 import { liveActiveCount, liveFailedCount, liveTotalSpeed, publishDownloadSummary } from './liveSummary'
 
 const route = useRoute()
@@ -293,21 +301,95 @@ onUnmounted(() => stopAlerts?.())
 }
 
 .quark-sidebar {
-  width: 248px;
+  width: 244px;
   flex-shrink: 0;
   background: var(--q-surface);
   border-right: 1px solid var(--q-border);
   display: flex;
   flex-direction: column;
-  padding: 18px 14px 16px;
+  padding: 14px 12px 14px;
 }
 
 .brand {
   display: flex;
   align-items: center;
   gap: 11px;
-  padding: 6px 10px 18px;
+  padding: 4px 8px 14px;
   cursor: pointer;
+  user-select: none;
+  color: inherit;
+  text-decoration: none;
+  border-radius: 10px;
+  outline: none;
+}
+
+.brand:focus-visible {
+  box-shadow: 0 0 0 3px var(--q-primary-ring);
+}
+
+.provider-switcher {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 4px;
+  padding: 4px;
+  margin-bottom: 12px;
+  border-radius: 10px;
+  background: var(--app-surface-subtle, #f1f5f9);
+  border: 1px solid var(--app-border-light, #edf1f7);
+  flex-shrink: 0;
+}
+
+.provider-tab {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  height: 30px;
+  padding: 0 8px;
+  border: none;
+  border-radius: 7px;
+  background: transparent;
+  color: var(--q-text-secondary);
+  font-size: 12.5px;
+  font-weight: 500;
+  cursor: pointer;
+  transition: background-color 0.15s ease, color 0.15s ease, box-shadow 0.15s ease;
+  white-space: nowrap;
+}
+
+.provider-tab:hover:not(.is-active) {
+  color: var(--q-text);
+  background: rgba(255, 255, 255, 0.55);
+}
+
+.provider-tab.is-active {
+  background: var(--q-surface);
+  color: var(--q-primary);
+  font-weight: 600;
+  box-shadow: 0 1px 3px rgba(15, 23, 42, 0.08);
+}
+
+.provider-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  flex-shrink: 0;
+}
+
+.provider-dot--baidu {
+  background: #2563eb;
+}
+
+.provider-dot--quark {
+  background: #7c3aed;
+}
+
+.nav-group-label {
+  padding: 2px 12px 6px;
+  font-size: 11px;
+  font-weight: 600;
+  letter-spacing: 0.04em;
+  color: var(--q-text-muted);
   user-select: none;
 }
 
