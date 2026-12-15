@@ -45,6 +45,8 @@ export interface UserAuth {
   avatar_url?: string
   vip_type?: number
   vip_level?: number
+  /** 绑定手机号（百度返回的脱敏号码，如 138*****000；未绑定或旧后端不返回时为空） */
+  phone?: string | null
   total_space?: number
   used_space?: number
   login_time: number

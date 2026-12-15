@@ -556,18 +556,33 @@ pub async fn get_current_user(
     };
 
     info!("✅ 找到活跃账号: UID={}, 用户名={}", user.uid, user.username);
+    let mut user = user;
 
     // 验证 BDUSS 是否仍然有效
-    match state
+    let verified = state
         .qrcode_auth
         .read()
         .await
-        .verify_bduss(&user.bduss)
-        .await
-    {
-        Ok(true) => {
+        .verify_bduss_with_info(&user.bduss)
+        .await;
+    match verified {
+        Ok(Some(fresh)) => {
             // BDUSS 有效，检查活跃账号客户端是否已初始化
             info!("BDUSS 验证通过");
+
+            // 旧账号登录时没存手机号：借这次查询补上（号码变更也一并同步）
+            if let Some(phone) = fresh.phone.filter(|_| fresh.uid == user.uid) {
+                if user.phone.as_deref() != Some(phone.as_str()) {
+                    let mut mgr = state.account_manager.lock().await;
+                    if let Err(e) = mgr
+                        .update_user_phone(Uid::new(user.uid), phone.clone())
+                        .await
+                    {
+                        warn!("保存手机号失败 uid={}: {}", user.uid, e);
+                    }
+                    user.phone = Some(phone);
+                }
+            }
 
             let client_initialized = state.active_client().await.is_some();
             if !client_initialized {
@@ -582,7 +597,7 @@ pub async fn get_current_user(
 
             Ok(Json(ApiResponse::success(PublicUserInfo::from(&user))))
         }
-        Ok(false) => {
+        Ok(None) => {
             // BDUSS 已失效。这里只标记 401，账号删除/切换由调用方按需触发。
             warn!("BDUSS 已失效 uid={}", user.uid);
             Ok(Json(ApiResponse::error(

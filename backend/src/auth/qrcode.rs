@@ -556,13 +556,20 @@ impl QRCodeAuth {
     /// 如果返回成功，说明BDUSS有效
     /// 如果返回错误，说明BDUSS已失效
     pub async fn verify_bduss(&self, bduss: &str) -> Result<bool> {
+        Ok(self.verify_bduss_with_info(bduss).await?.is_some())
+    }
+
+    /// 同 [`verify_bduss`](Self::verify_bduss)，有效时一并返回接口给出的最新用户信息。
+    ///
+    /// 返回 `Ok(Some(user))` = 有效；`Ok(None)` = 已失效；`Err` = 网络错误等无结论。
+    pub async fn verify_bduss_with_info(&self, bduss: &str) -> Result<Option<UserAuth>> {
         info!("验证BDUSS是否有效");
 
         // 尝试获取用户信息
         match self.get_user_info(bduss).await {
             Ok(user) => {
                 info!("BDUSS有效，用户: {}, UID: {}", user.username, user.uid);
-                Ok(true)
+                Ok(Some(user))
             }
             Err(e) => {
                 // 区分网络/代理错误与真正的 BDUSS 失效
@@ -572,7 +579,7 @@ impl QRCodeAuth {
                     Err(e)
                 } else {
                     warn!("BDUSS已失效: {}", e);
-                    Ok(false)
+                    Ok(None)
                 }
             }
         }
@@ -663,7 +670,7 @@ impl QRCodeAuth {
             username, nickname, uid, vip_type
         );
 
-        Ok(UserAuth::new_with_details(
+        let mut user = UserAuth::new_with_details(
             uid,
             username,
             bduss.to_string(),
@@ -672,7 +679,9 @@ impl QRCodeAuth {
             vip_type,
             total_space,
             used_space,
-        ))
+        );
+        user.phone = parse_masked_phone(user_info);
+        Ok(user)
     }
 
     /// 获取用户UID
@@ -688,6 +697,17 @@ impl QRCodeAuth {
     }
 }
 
+/// 从网盘 `membership/user/info` 的 `user_info` 里取绑定手机号。
+///
+/// 百度返回的已是脱敏号码（如 `138*****000`），原样保存；未绑定时为空串 → `None`。
+pub(crate) fn parse_masked_phone(user_info: &Value) -> Option<String> {
+    user_info["phone"]
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+}
+
 impl Default for QRCodeAuth {
     fn default() -> Self {
         Self::new().expect("Failed to create QRCodeAuth")
@@ -697,6 +717,14 @@ impl Default for QRCodeAuth {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn parse_masked_phone_reads_user_info() {
+        let info = serde_json::json!({"phone": "138*****000"});
+        assert_eq!(parse_masked_phone(&info).as_deref(), Some("138*****000"));
+        assert_eq!(parse_masked_phone(&serde_json::json!({"phone": ""})), None);
+        assert_eq!(parse_masked_phone(&serde_json::json!({})), None);
+    }
 
     #[tokio::test]
     async fn test_generate_qrcode() {

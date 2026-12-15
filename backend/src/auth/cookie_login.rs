@@ -196,7 +196,7 @@ impl CookieLoginAuth {
         let total_space = json["total"].as_u64();
         let used_space = json["used"].as_u64();
 
-        Ok(UserAuth::new_with_details(
+        let mut user = UserAuth::new_with_details(
             uid,
             username,
             bduss.to_string(),
@@ -205,7 +205,9 @@ impl CookieLoginAuth {
             vip_type,
             total_space,
             used_space,
-        ))
+        );
+        user.phone = crate::auth::qrcode::parse_masked_phone(user_info);
+        Ok(user)
     }
 }
 

@@ -116,6 +116,9 @@ impl AccountManager {
             if user.vip_level.is_none() {
                 user.vip_level = existing.vip_level;
             }
+            if user.phone.is_none() {
+                user.phone = existing.phone.clone();
+            }
             // 同一 BDUSS 的回写（预热等）保留体检结果；换了 BDUSS（重新登录）则清空
             if user.bduss == existing.bduss {
                 user.session_check = existing.session_check.clone();
@@ -178,6 +181,22 @@ impl AccountManager {
             Some(user) if user.vip_level != Some(vip_level) => {
                 user.vip_level = Some(vip_level);
                 info!("AccountManager: 更新 vip_level uid={raw} level={vip_level}");
+                self.save().await?;
+                Ok(true)
+            }
+            _ => Ok(false),
+        }
+    }
+
+    /// 更新指定用户的脱敏手机号。
+    ///
+    /// 返回 `Ok(true)` 表示有变化并已持久化；`uid` 不存在或未变返回 `Ok(false)`。
+    pub async fn update_user_phone(&mut self, uid: Uid, phone: String) -> Result<bool> {
+        let raw = uid.raw();
+        match self.data.users.iter_mut().find(|u| u.uid == raw) {
+            Some(user) if user.phone.as_deref() != Some(phone.as_str()) => {
+                user.phone = Some(phone);
+                info!("AccountManager: 更新 phone uid={raw}");
                 self.save().await?;
                 Ok(true)
             }
@@ -478,6 +497,36 @@ mod tests {
         mgr2.delete_user(Uid::new(100)).await.unwrap();
         assert!(mgr2.active_uid().is_none());
         assert!(mgr2.list_users().is_empty());
+    }
+
+    #[tokio::test]
+    async fn test_phone_update_and_preserved_on_readd() {
+        let dir = tempdir().unwrap();
+        let file = dir.path().join("accounts.json");
+        let mut mgr = AccountManager::load(&file).await.unwrap();
+        mgr.add_user(UserAuth::new(7, "x".into(), "b".into()))
+            .await
+            .unwrap();
+
+        assert!(!mgr.update_user_phone(Uid::new(8), "1".into()).await.unwrap());
+        assert!(mgr
+            .update_user_phone(Uid::new(7), "138*****000".into())
+            .await
+            .unwrap());
+        assert!(!mgr
+            .update_user_phone(Uid::new(7), "138*****000".into())
+            .await
+            .unwrap());
+
+        // 回写不带手机号的快照（预热等）时保留已有手机号
+        mgr.add_user(UserAuth::new(7, "x".into(), "b".into()))
+            .await
+            .unwrap();
+        let reloaded = AccountManager::load(&file).await.unwrap();
+        assert_eq!(
+            reloaded.get_user(Uid::new(7)).unwrap().phone.as_deref(),
+            Some("138*****000")
+        );
     }
 
     #[tokio::test]

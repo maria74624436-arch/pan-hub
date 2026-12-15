@@ -215,6 +215,11 @@ pub struct UserAuth {
     /// 旧 `accounts.json` 无此字段 → `None`。
     #[serde(default)]
     pub vip_level: Option<u32>,
+    /// 绑定手机号（百度返回的脱敏号码，如 `138*****000`）
+    ///
+    /// 旧 `accounts.json` 无此字段 → `None`，`/auth/user` 校验 BDUSS 时顺带补上。
+    #[serde(default)]
+    pub phone: Option<String>,
     /// 网盘容量（字节）
     pub total_space: Option<u64>,
     /// 已使用空间（字节）
@@ -279,6 +284,7 @@ impl UserAuth {
             avatar_url: None,
             vip_type: None,
             vip_level: None,
+            phone: None,
             total_space: None,
             used_space: None,
             bduss,
@@ -315,6 +321,7 @@ impl UserAuth {
             avatar_url,
             vip_type,
             vip_level: None,
+            phone: None,
             total_space,
             used_space,
             bduss,
@@ -353,6 +360,8 @@ pub struct PublicUserInfo {
     pub avatar_url: Option<String>,
     pub vip_type: Option<u32>,
     pub vip_level: Option<u32>,
+    /// 脱敏手机号（百度原样返回的掩码形式）
+    pub phone: Option<String>,
     pub total_space: Option<u64>,
     pub used_space: Option<u64>,
     pub login_time: i64,
@@ -367,6 +376,7 @@ impl From<&UserAuth> for PublicUserInfo {
             avatar_url: user.avatar_url.clone(),
             vip_type: user.vip_type,
             vip_level: user.vip_level,
+            phone: user.phone.clone(),
             total_space: user.total_space,
             used_space: user.used_space,
             login_time: user.login_time,
@@ -514,8 +524,10 @@ mod tests {
         let mut user = UserAuth::new(1, "u".into(), "SECRET_BDUSS".into());
         user.stoken = Some("SECRET_STOKEN".into());
         user.cookies = Some("BDUSS=SECRET_BDUSS".into());
+        user.phone = Some("138*****000".into());
         let json = serde_json::to_string(&PublicUserInfo::from(&user)).unwrap();
         assert!(!json.contains("SECRET"), "{json}");
+        assert!(json.contains("\"phone\":\"138*****000\""), "{json}");
 
         let status = QRCodeStatus::Success {
             user,

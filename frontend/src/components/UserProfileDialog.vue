@@ -42,6 +42,9 @@
         <el-descriptions-item label="UID">
           {{ profile?.uid || '-' }}
         </el-descriptions-item>
+        <el-descriptions-item label="手机号">
+          {{ profile?.phone || '-' }}
+        </el-descriptions-item>
         <el-descriptions-item label="登录时间">
           {{ loginTimeFormatted }}
         </el-descriptions-item>
