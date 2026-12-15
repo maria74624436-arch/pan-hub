@@ -947,9 +947,6 @@ onUnmounted(() => {
 // 移动端样式
 // =====================
 .is-mobile {
-  // 移动端高度适配（减去顶部栏 56px 和底部导航栏 58px，与 MainLayout 保持一致）
-  height: calc(100vh - 56px - 58px);
-
   .toolbar {
     padding: 12px 16px;
 

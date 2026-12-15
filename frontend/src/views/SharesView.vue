@@ -4,7 +4,7 @@
     <div class="page-header">
       <div class="header-left">
         <el-tag :type="activeCountType" effect="light" size="default" class="tabular-nums">
-          {{ total }} 条分享记录
+          {{ headerCountText }}
         </el-tag>
       </div>
       <div class="header-right">
@@ -14,6 +14,28 @@
             <el-icon><Refresh /></el-icon>
             刷新
           </el-button>
+          <el-dropdown
+              v-if="selectedIds.length > 0"
+              class="batch-expire-dropdown"
+              trigger="click"
+              @command="handleBatchExpire"
+          >
+            <el-button :loading="batchExpireUpdating">
+              <el-icon><Timer /></el-icon>
+              批量修改有效期 ({{ selectedIds.length }})
+            </el-button>
+            <template #dropdown>
+              <el-dropdown-menu>
+                <el-dropdown-item
+                    v-for="opt in SHARE_EXPIRE_OPTIONS"
+                    :key="opt.days"
+                    :command="opt.days"
+                >
+                  {{ opt.label }}
+                </el-dropdown-item>
+              </el-dropdown-menu>
+            </template>
+          </el-dropdown>
           <el-button
               v-if="selectedIds.length > 0"
               type="danger"
@@ -29,6 +51,27 @@
           <el-button circle @click="refreshList" :loading="loading">
             <el-icon><Refresh /></el-icon>
           </el-button>
+          <el-dropdown
+              v-if="selectedIds.length > 0"
+              class="batch-expire-dropdown"
+              trigger="click"
+              @command="handleBatchExpire"
+          >
+            <el-button circle :loading="batchExpireUpdating" aria-label="批量修改有效期">
+              <el-icon><Timer /></el-icon>
+            </el-button>
+            <template #dropdown>
+              <el-dropdown-menu>
+                <el-dropdown-item
+                    v-for="opt in SHARE_EXPIRE_OPTIONS"
+                    :key="opt.days"
+                    :command="opt.days"
+                >
+                  {{ opt.label }}
+                </el-dropdown-item>
+              </el-dropdown-menu>
+            </template>
+          </el-dropdown>
           <el-button
               v-if="selectedIds.length > 0"
               circle
@@ -49,6 +92,7 @@
         v-loading="loading"
         @selection-change="handleSelectionChange"
         class="share-table"
+        :row-class-name="shareRowClass"
     >
       <el-table-column type="selection" width="48" />
       <el-table-column label="文件" prop="typicalPath" min-width="220">
@@ -68,10 +112,20 @@
           <span class="tabular-nums">{{ row.viewCount }}</span>
         </template>
       </el-table-column>
+      <el-table-column v-if="showDownloadCount" label="下载" width="84" align="center">
+        <template #default="{ row }">
+          <span class="tabular-nums">{{ row.downloadCount ?? '-' }}</span>
+        </template>
+      </el-table-column>
+      <el-table-column v-if="showTransferCount" label="保存" width="84" align="center">
+        <template #default="{ row }">
+          <span class="tabular-nums">{{ row.transferCount ?? '-' }}</span>
+        </template>
+      </el-table-column>
       <el-table-column label="状态" width="100" align="center">
         <template #default="{ row }">
-          <el-tag :type="getStatusType(row.status)" effect="light" size="small">
-            {{ getStatusText(row.status) }}
+          <el-tag :type="getStatusType(row)" effect="light" size="small" class="share-status-tag">
+            {{ getStatusText(row) }}
           </el-tag>
         </template>
       </el-table-column>
@@ -80,14 +134,57 @@
           <span class="tabular-nums">{{ formatExpireTime(row) }}</span>
         </template>
       </el-table-column>
-      <el-table-column label="操作" width="210" fixed="right" align="right">
+      <el-table-column label="操作" width="280" fixed="right" align="right">
         <template #default="{ row }">
-          <el-button size="small" type="primary" plain @click="handleGetDetail(row)" :icon="Key">
+          <el-button
+              size="small"
+              type="primary"
+              plain
+              @click="handleGetDetail(row)"
+              :icon="Key"
+              :disabled="isDeadActionLocked(row)"
+              :title="deadActionTitle(row)"
+          >
             提取码
           </el-button>
-          <el-button size="small" link @click="handleCopyLink(row)" :icon="Link">
+          <el-button
+              size="small"
+              link
+              @click="handleCopyLink(row)"
+              :icon="Link"
+              :disabled="isDeadActionLocked(row)"
+              :title="deadActionTitle(row)"
+          >
             复制
           </el-button>
+          <el-dropdown
+              class="row-expire-dropdown"
+              trigger="click"
+              :disabled="isExpireLocked(row)"
+              @command="(days: ShareExpireDays) => handleModifyExpire(row, days)"
+          >
+            <el-button
+                size="small"
+                link
+                :icon="Timer"
+                :disabled="isExpireLocked(row)"
+                :loading="expireUpdatingIds.includes(row.shareId)"
+                :title="expireButtonTitle(row)"
+            >
+              有效期
+            </el-button>
+            <template #dropdown>
+              <el-dropdown-menu>
+                <el-dropdown-item
+                    v-for="opt in SHARE_EXPIRE_OPTIONS"
+                    :key="opt.days"
+                    :command="opt.days"
+                >
+                  {{ opt.label }}
+                </el-dropdown-item>
+              </el-dropdown-menu>
+            </template>
+          </el-dropdown>
           <el-button size="small" type="danger" link @click="handleCancel(row)" :icon="Delete">
             取消
           </el-button>
@@ -102,7 +199,7 @@
           v-for="item in shareList"
           :key="item.shareId"
           class="share-card"
-          :class="{ selected: selectedIds.includes(item.shareId) }"
+          :class="[{ selected: selectedIds.includes(item.shareId) }, deadShareClass(item)]"
       >
         <div class="card-header" @click="toggleSelect(item.shareId)">
           <el-checkbox
@@ -111,8 +208,8 @@
               @change="() => toggleSelect(item.shareId)"
           />
           <span class="file-name">{{ getFileName(item.typicalPath) }}</span>
-          <el-tag size="small" :type="getStatusType(item.status)">
-            {{ getStatusText(item.status) }}
+          <el-tag size="small" :type="getStatusType(item)" class="share-status-tag">
+            {{ getStatusText(item) }}
           </el-tag>
         </div>
 
@@ -121,19 +218,64 @@
             <span class="label">链接:</span>
             <span class="value link-text">{{ item.shortlink }}</span>
           </div>
-          <div class="info-row">
+          <!-- 浏览 / 下载 / 保存各占一行（接口没返回的计数不显示） -->
+          <div class="info-row stat-row">
             <span class="label">浏览:</span>
             <span class="value">{{ item.viewCount }} 次</span>
           </div>
-          <div class="info-row">
+          <div v-if="item.downloadCount != null" class="info-row stat-row">
+            <span class="label">下载:</span>
+            <span class="value">{{ item.downloadCount }} 次</span>
+          </div>
+          <div v-if="item.transferCount != null" class="info-row stat-row">
+            <span class="label">保存:</span>
+            <span class="value">{{ item.transferCount }} 次</span>
+          </div>
+          <div class="info-row expire-row">
             <span class="label">过期:</span>
             <span class="value">{{ formatExpireTime(item) }}</span>
           </div>
         </div>
 
         <div class="card-actions" @click.stop>
-          <el-button size="small" :icon="Key" @click="handleGetDetail(item)">提取码</el-button>
-          <el-button size="small" :icon="Link" @click="handleCopyLink(item)">复制</el-button>
+          <el-button
+              size="small"
+              :icon="Key"
+              :disabled="isDeadActionLocked(item)"
+              @click="handleGetDetail(item)"
+          >提取码</el-button>
+          <el-button
+              size="small"
+              :icon="Link"
+              :disabled="isDeadActionLocked(item)"
+              @click="handleCopyLink(item)"
+          >复制</el-button>
+          <el-dropdown
+              class="row-expire-dropdown"
+              trigger="click"
+              :disabled="isExpireLocked(item)"
+              @command="(days: ShareExpireDays) => handleModifyExpire(item, days)"
+          >
+            <el-button
+                size="small"
+                :icon="Timer"
+                :disabled="isExpireLocked(item)"
+                :loading="expireUpdatingIds.includes(item.shareId)"
+            >
+              有效期
+            </el-button>
+            <template #dropdown>
+              <el-dropdown-menu>
+                <el-dropdown-item
+                    v-for="opt in SHARE_EXPIRE_OPTIONS"
+                    :key="opt.days"
+                    :command="opt.days"
+                >
+                  {{ opt.label }}
+                </el-dropdown-item>
+              </el-dropdown-menu>
+            </template>
+          </el-dropdown>
           <el-button size="small" type="danger" :icon="Delete" @click="handleCancel(item)">取消</el-button>
         </div>
       </div>
@@ -142,7 +284,8 @@
       <el-empty v-if="shareList.length === 0 && !loading" description="暂无分享记录" />
     </div>
 
-    <!-- 分页 -->
+    <!-- 分页：百度 /share/record 不返回总数，用 nextpage（has_more）翻页；
+         万一接口给了 total 才用完整分页条 -->
     <div class="pagination-wrapper" v-if="total > 0">
       <el-pagination
           v-model:current-page="currentPage"
@@ -151,6 +294,25 @@
           :layout="isMobile ? 'prev, pager, next' : 'total, prev, pager, next'"
           @current-change="handlePageChange"
       />
+    </div>
+    <div class="pagination-wrapper simple-pager" v-else-if="currentPage > 1 || hasMore">
+      <el-button
+          size="small"
+          class="pager-prev"
+          :disabled="currentPage <= 1 || loading"
+          @click="handlePageChange(currentPage - 1)"
+      >
+        上一页
+      </el-button>
+      <span class="pager-text">第 {{ currentPage }} 页</span>
+      <el-button
+          size="small"
+          class="pager-next"
+          :disabled="!hasMore || loading"
+          @click="handlePageChange(currentPage + 1)"
+      >
+        下一页
+      </el-button>
     </div>
 
     <!-- 分享详情弹窗 - 移动端底部抽屉 -->
@@ -207,24 +369,38 @@ import {
   Key,
   Link,
   DocumentCopy,
+  Timer,
 } from '@element-plus/icons-vue'
 import { useIsMobile } from '@/utils/responsive'
 import { copyText } from '@/utils/clipboard'
+import { useUiPrefsStore } from '@/stores/uiPrefs'
 import {
+  deadShareKind,
   getShareList,
   getShareDetail,
   cancelShare,
+  modifyShareExpire,
+  SHARE_EXPIRE_OPTIONS,
+  type ShareExpireDays,
+  type ShareExpireItemResult,
   type ShareRecord,
   type ShareDetailData,
 } from '@/api/share'
 
 // 响应式检测
 const isMobile = useIsMobile()
+const uiPrefs = useUiPrefsStore()
 
 // 状态
 const loading = ref(false)
 const shareList = ref<ShareRecord[]>([])
+// 下载 / 保存次数：百度接口返回了才显示对应列（不返回时不臆造为 0）
+const showDownloadCount = computed(() => shareList.value.some((r) => r.downloadCount != null))
+const showTransferCount = computed(() => shareList.value.some((r) => r.transferCount != null))
+// 百度 /share/record 不返回 total（恒为 0），本页条数看 count，翻页看 has_more（nextpage）
 const total = ref(0)
+const pageCount = ref(0)
+const hasMore = ref(false)
 
 // 请求版本号 — 切账号 / 切页 时丢弃旧请求回包
 //
@@ -237,6 +413,11 @@ let shareDetailRequestVersion = 0
 const currentPage = ref(1)
 const pageSize = 20
 const selectedIds = ref<number[]>([])
+// 正在修改有效期的分享（按钮 loading / 防重复提交）
+const expireUpdatingIds = ref<number[]>([])
+const batchExpireUpdating = ref(false)
+// 账号代次：切账号后丢弃旧账号的有效期修改回包，避免写到新账号列表上
+let accountEpoch = 0
 
 // 详情弹窗状态
 const detailVisible = ref(false)
@@ -245,9 +426,47 @@ const currentShareRecord = ref<ShareRecord | null>(null)
 
 // 计算属性
 const activeCountType = computed(() => {
-  if (total.value === 0) return 'info'
+  if (total.value === 0 && shareList.value.length === 0) return 'info'
   return 'success'
 })
+
+// 顶部计数：有 total 用 total；否则用本页条数（count / 列表长度），不再显示「0 条」。
+// 有多页时注明「本页」，避免把本页条数误读成总数
+const headerCountText = computed(() => {
+  if (total.value > 0) return `${total.value} 条分享记录`
+  const n = pageCount.value || shareList.value.length
+  if (currentPage.value > 1 || hasMore.value) return `第 ${currentPage.value} 页 · 本页 ${n} 条`
+  return `${n} 条分享记录`
+})
+
+// ---------- 失效分享（文件已删除 / 已过期） ----------
+
+// 表格行 / 卡片的高亮 class（界面偏好可关闭）
+function deadShareClass(record: ShareRecord): string {
+  if (!uiPrefs.highlightDeadShares) return ''
+  const kind = deadShareKind(record)
+  return kind ? `dead-share dead-share--${kind}` : ''
+}
+
+function shareRowClass({ row }: { row: ShareRecord }): string {
+  return deadShareClass(row)
+}
+
+// 界面偏好开启时，失效分享只保留「取消分享」
+function isDeadActionLocked(record: ShareRecord): boolean {
+  return uiPrefs.disableDeadShareActions && deadShareKind(record) !== null
+}
+
+function deadActionTitle(record: ShareRecord): string | undefined {
+  if (!isDeadActionLocked(record)) return undefined
+  return deadShareKind(record) === 'deleted' ? '分享的文件已被删除，只能取消分享' : '分享已过期，只能取消分享'
+}
+
+function expireButtonTitle(record: ShareRecord): string {
+  if (isExpired(record)) return '已过期的分享不能修改有效期'
+  if (isDeadActionLocked(record)) return '分享的文件已被删除，只能取消分享'
+  return '修改有效期'
+}
 
 // 获取文件名
 function getFileName(path: string): string {
@@ -256,9 +475,12 @@ function getFileName(path: string): string {
   return parts[parts.length - 1] || path
 }
 
-// 获取状态类型
-function getStatusType(status: number): 'success' | 'danger' | 'warning' | 'info' {
-  switch (status) {
+// 获取状态类型（失效分享优先：百度对它们的 status 是 0 / 10 等，不能直接映射）
+function getStatusType(record: ShareRecord): 'success' | 'danger' | 'warning' | 'info' {
+  const kind = deadShareKind(record)
+  if (kind === 'deleted') return 'danger'
+  if (kind === 'expired') return 'warning'
+  switch (record.status) {
     case 0:
       return 'success'
     case 1:
@@ -269,8 +491,11 @@ function getStatusType(status: number): 'success' | 'danger' | 'warning' | 'info
 }
 
 // 获取状态文本
-function getStatusText(status: number): string {
-  switch (status) {
+function getStatusText(record: ShareRecord): string {
+  const kind = deadShareKind(record)
+  if (kind === 'deleted') return '已删除'
+  if (kind === 'expired') return '已过期'
+  switch (record.status) {
     case 0:
       return '正常'
     case 1:
@@ -283,8 +508,10 @@ function getStatusText(status: number): string {
 }
 
 // 格式化过期时间
+// 后端已把百度的 expiredTime（剩余秒数）换算成过期时间点（优先 lastExpireTime），
+// 这里的 expiredTime 是 Unix 秒级时间戳；0 = 永久（或已过期）
 function formatExpireTime(record: ShareRecord): string {
-  if (record.expiredType === -1) {
+  if (deadShareKind(record) === 'expired') {
     return '已过期'
   }
 
@@ -311,6 +538,135 @@ function formatExpireTime(record: ShareRecord): string {
   })
 }
 
+// 是否已过期（与 formatExpireTime 判定一致）
+function isExpired(record: ShareRecord): boolean {
+  if (deadShareKind(record) === 'expired') return true
+  const ts = record.expiredTime
+  if (!ts) return false
+  const ms = ts > 10000000000 ? ts : ts * 1000
+  return ms < Date.now()
+}
+
+// 网页端同样不允许修改已过期分享的有效期；修改中也锁住
+// 界面偏好「失效分享只保留取消」开启时，文件已删除的分享同样锁住
+function isExpireLocked(record: ShareRecord): boolean {
+  return (
+    isExpired(record) ||
+    isDeadActionLocked(record) ||
+    expireUpdatingIds.value.includes(record.shareId) ||
+    batchExpireUpdating.value
+  )
+}
+
+function expireLabel(days: ShareExpireDays): string {
+  return SHARE_EXPIRE_OPTIONS.find((o) => o.days === days)?.label ?? `${days}天有效`
+}
+
+// 用接口返回值就地更新行，不整表刷新
+function applyExpireResults(results: ShareExpireItemResult[]) {
+  for (const r of results) {
+    if (!r.success || r.expiredType == null || r.expiredTime == null) continue
+    const row = shareList.value.find((item) => item.shareId === r.shareId)
+    if (row) {
+      row.expiredType = r.expiredType
+      row.expiredTime = r.expiredTime
+    }
+  }
+}
+
+async function runModifyExpire(shareIds: number[], days: ShareExpireDays) {
+  const epoch = accountEpoch
+  const data = await modifyShareExpire(shareIds, days)
+  if (epoch !== accountEpoch) return null
+  applyExpireResults(data.results)
+  return data
+}
+
+// 修改单个分享有效期
+async function handleModifyExpire(record: ShareRecord, days: ShareExpireDays) {
+  if (isExpireLocked(record)) return
+  const id = record.shareId
+  const epoch = accountEpoch
+  expireUpdatingIds.value.push(id)
+  try {
+    const data = await runModifyExpire([id], days)
+    if (!data) return
+    const r = data.results.find((x) => x.shareId === id)
+    if (r?.success) {
+      ElMessage.success(`有效期已改为「${expireLabel(days)}」`)
+    } else {
+      ElMessage.error(`修改有效期失败：${r?.error || '未知错误'}`)
+    }
+  } catch (error: any) {
+    console.error('修改有效期失败:', error)
+    ElMessage.error(error.message || '修改有效期失败')
+    // 请求失败（超时 / 网络）时结果未知，重新拉列表以显示真实有效期
+    if (epoch === accountEpoch) refreshList()
+  } finally {
+    if (epoch === accountEpoch) {
+      expireUpdatingIds.value = expireUpdatingIds.value.filter((x) => x !== id)
+    }
+  }
+}
+
+// 批量修改有效期（跳过已过期的分享，与网页端一致）
+async function handleBatchExpire(days: ShareExpireDays) {
+  if (selectedIds.value.length === 0 || batchExpireUpdating.value) return
+  // 只跳过当前列表里能确认已过期（或按界面偏好锁定的失效分享）的；
+  // 不在当前页的选中项交给后端（失败会逐条返回原因）
+  let skippedLocked = 0
+  const targets = selectedIds.value.filter((id) => {
+    const row = shareList.value.find((item) => item.shareId === id)
+    if (!row || isExpired(row)) return !row
+    if (isDeadActionLocked(row)) {
+      skippedLocked++
+      return false
+    }
+    return true
+  })
+  const skipped = selectedIds.value.length - targets.length
+  const skippedWhat = skippedLocked > 0 ? '已过期或文件已删除' : '已过期'
+  if (targets.length === 0) {
+    ElMessage.warning(`选中的分享都${skippedWhat}，无法修改有效期`)
+    return
+  }
+  try {
+    await ElMessageBox.confirm(
+        `确定把选中的 ${targets.length} 个分享的有效期改为「${expireLabel(days)}」吗？` +
+        (skipped > 0 ? `（已跳过 ${skipped} 个${skippedWhat}的分享）` : ''),
+        '批量修改有效期',
+        { confirmButtonText: '确定', cancelButtonText: '取消', type: 'info' },
+    )
+  } catch {
+    return
+  }
+  const epoch = accountEpoch
+  batchExpireUpdating.value = true
+  try {
+    const data = await runModifyExpire(targets, days)
+    if (!data) return
+    if (data.failedCount === 0) {
+      ElMessage.success(`已将 ${data.successCount} 个分享的有效期改为「${expireLabel(days)}」`)
+    } else {
+      const firstError = data.results.find((r) => !r.success)?.error || '未知错误'
+      const msg = `成功 ${data.successCount} 个，失败 ${data.failedCount} 个：${firstError}`
+      if (data.successCount > 0) {
+        ElMessage.warning(msg)
+      } else {
+        ElMessage.error(msg)
+      }
+    }
+  } catch (error: any) {
+    console.error('批量修改有效期失败:', error)
+    ElMessage.error(error.message || '批量修改有效期失败')
+    if (epoch === accountEpoch) refreshList()
+  } finally {
+    if (epoch === accountEpoch) {
+      batchExpireUpdating.value = false
+    }
+  }
+}
+
 // 刷新列表
 async function refreshList() {
   // 请求版本号防御
@@ -323,7 +679,9 @@ async function refreshList() {
       return
     }
     shareList.value = data.list
-    total.value = data.total
+    total.value = data.total || 0
+    pageCount.value = data.count ?? data.list.length
+    hasMore.value = data.has_more ?? false
   } catch (error: any) {
     if (version !== shareListRequestVersion) return
     console.error('获取分享列表失败:', error)
@@ -358,6 +716,7 @@ function toggleSelect(shareId: number) {
 
 // 获取分享详情
 async function handleGetDetail(record: ShareRecord) {
+  if (isDeadActionLocked(record)) return
   // 详情请求版本号防御
   const version = ++shareDetailRequestVersion
   try {
@@ -375,6 +734,7 @@ async function handleGetDetail(record: ShareRecord) {
 
 // 复制链接
 async function handleCopyLink(record: ShareRecord) {
+  if (isDeadActionLocked(record)) return
   if (await copyText(record.shortlink)) {
     ElMessage.success('链接已复制到剪贴板')
   } else {
@@ -469,10 +829,16 @@ async function handleBatchCancel() {
 // 让旧账号 in-flight `getShareList` 回包被 refreshList 内部 version check 丢弃，
 // 避免覆盖新账号视图。
 function handleActiveChanged() {
+  accountEpoch++ // 丢弃旧账号有效期修改回包
+  expireUpdatingIds.value = []
+  batchExpireUpdating.value = false
   shareListRequestVersion++
   shareDetailRequestVersion++ // 丢弃旧账号详情请求回包
   shareList.value = []
   total.value = 0
+  pageCount.value = 0
+  hasMore.value = false
+  currentPage.value = 1
   detailVisible.value = false
   currentShareRecord.value = null
   currentDetail.value = null
@@ -549,6 +915,12 @@ onBeforeUnmount(() => {
   flex-direction: column;
 }
 
+/* 表格行内「有效期」下拉：与相邻 link 按钮保持 Element Plus 默认 12px 间距 */
+.share-table .row-expire-dropdown {
+  margin: 0 12px;
+  vertical-align: middle;
+}
+
 .share-table {
   flex: 1;
 
@@ -621,6 +993,44 @@ onBeforeUnmount(() => {
   }
 }
 
+/* =====================
+   失效分享高亮（界面偏好「高亮失效分享」）
+   用 Element Plus 颜色变量：浅色 / 暗色主题下都是低饱和底色
+   ===================== */
+.share-table :deep(.el-table__row.dead-share--deleted) > td.el-table__cell {
+  background-color: var(--el-color-danger-light-9);
+}
+
+.share-table :deep(.el-table__row.dead-share--expired) > td.el-table__cell {
+  background-color: var(--el-color-warning-light-9);
+}
+
+.share-table :deep(.el-table__row.dead-share--deleted .file-name) {
+  color: var(--el-color-danger);
+}
+
+.share-table :deep(.el-table__row.dead-share--expired .file-name) {
+  color: var(--el-color-warning-dark-2);
+}
+
+.share-card.dead-share--deleted {
+  background: var(--el-color-danger-light-9);
+  border-left: 3px solid var(--el-color-danger-light-5);
+
+  .card-header .file-name {
+    color: var(--el-color-danger);
+  }
+}
+
+.share-card.dead-share--expired {
+  background: var(--el-color-warning-light-9);
+  border-left: 3px solid var(--el-color-warning-light-5);
+
+  .card-header .file-name {
+    color: var(--el-color-warning-dark-2);
+  }
+}
+
 .card-actions {
   display: flex;
   gap: 8px;
@@ -632,6 +1042,20 @@ onBeforeUnmount(() => {
     flex: 1;
     min-height: 44px; /* 触摸友好的最小高度 */
   }
+
+  /* 下拉包裹的按钮与相邻按钮保持和原来一致的间距（gap + Element Plus 的 12px） */
+  .row-expire-dropdown {
+    flex: 1;
+    margin-left: 12px;
+
+    .el-button {
+      width: 100%;
+    }
+  }
+
+  .row-expire-dropdown + .el-button {
+    margin-left: 12px;
+  }
 }
 
 /* =====================
@@ -641,6 +1065,16 @@ onBeforeUnmount(() => {
   padding: 16px 0;
   display: flex;
   justify-content: center;
+}
+
+.simple-pager {
+  align-items: center;
+  gap: 12px;
+
+  .pager-text {
+    font-size: 13px;
+    color: var(--el-text-color-regular);
+  }
 }
 
 /* =====================

@@ -23,7 +23,8 @@ use crate::share_sync::events::{
     NoopShareSyncEventPublisher, ShareSyncEvent, ShareSyncEventPublisher,
 };
 use crate::share_sync::executor::{
-    ApplyOutcome, ExecutorHooks, NetdiskTargetEntry, ShareSyncExecutor,
+    seed_diff_summary, ApplyOutcome, ExecutorHooks, NetdiskRepairPlan, NetdiskTargetEntry,
+    ShareSyncExecutor,
 };
 use crate::share_sync::persistence::{
     ShareSyncPersistence, RUN_PHASE_DIFFING, RUN_PHASE_EXECUTING, RUN_PHASE_SCANNING,
@@ -33,17 +34,101 @@ use crate::share_sync::scheduler::{describe_schedule, SubscriptionScheduler};
 use crate::share_sync::snapshot::{
     CapturedShare, ScanCache, ScanProgressSink, ShareSnapshot, ShareSnapshotItem, SnapshotCollector,
 };
-use crate::share_sync::types::{ConflictStrategy, RunStatus};
+use crate::share_sync::types::{ConflictStrategy, DiffSummary, RunStatus};
 use crate::transfer::{TransferManager, TransferStatus};
 use async_trait::async_trait;
 use dashmap::DashMap;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU8, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
+use tokio_util::sync::CancellationToken;
 use tracing::{debug, error, info, warn};
 use uuid::Uuid;
+
+/// 扫描阶段的阶段标记（原子状态机）。
+///
+/// 取消只接受「扫描中」这一个阶段：一旦进入执行阶段就必须拒绝取消，
+/// 否则会取消掉已经开始的转存/下载。
+const SCAN_STAGE_SCANNING: u8 = 0;
+const SCAN_STAGE_EXECUTING: u8 = 1;
+const SCAN_STAGE_CANCELLED: u8 = 2;
+
+/// 一轮扫描的可取消句柄。
+///
+/// `run_id` 用于把取消请求绑定到用户看到的那一轮：身份不符的迟到请求不得取消新一轮。
+#[derive(Clone)]
+struct ScanHandle {
+    run_id: String,
+    token: CancellationToken,
+    /// 阶段状态机（扫描中 / 执行中 / 已取消）
+    stage: Arc<AtomicU8>,
+}
+
+impl ScanHandle {
+    fn new(run_id: String) -> Self {
+        Self {
+            run_id,
+            token: CancellationToken::new(),
+            stage: Arc::new(AtomicU8::new(SCAN_STAGE_SCANNING)),
+        }
+    }
+
+    /// 是否仍处于「扫描中」
+    fn is_scanning(&self) -> bool {
+        self.stage.load(Ordering::Acquire) == SCAN_STAGE_SCANNING
+    }
+
+    /// 抢占取消：只有仍处于「扫描中」才成功（CAS 原子）。
+    ///
+    /// 失败说明这一轮已进入执行阶段（或已被取消）—— 两种情况都不能再取消。
+    fn try_cancel(&self) -> bool {
+        self.stage
+            .compare_exchange(
+                SCAN_STAGE_SCANNING,
+                SCAN_STAGE_CANCELLED,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            )
+            .is_ok()
+    }
+
+    /// 推进到执行阶段；返回 false 表示这一轮已被取消 —— 不得再执行。
+    fn try_enter_executing(&self) -> bool {
+        self.stage
+            .compare_exchange(
+                SCAN_STAGE_SCANNING,
+                SCAN_STAGE_EXECUTING,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            )
+            .is_ok()
+    }
+}
+
+/// RAII 守卫：run 结束时移除本轮登记的取消句柄。
+///
+/// 只移除按 `run_id` 比对属于本轮的那一个，否则旧 run 收尾会删掉新一轮的令牌，
+/// 新一轮就再也取消不了。
+struct ScanHandleGuard<'g> {
+    handles: &'g DashMap<String, ScanHandle>,
+    sub_id: String,
+    run_id: String,
+}
+
+impl Drop for ScanHandleGuard<'_> {
+    fn drop(&mut self) {
+        let is_mine = self
+            .handles
+            .get(&self.sub_id)
+            .map(|h| h.run_id == self.run_id)
+            .unwrap_or(false);
+        if is_mine {
+            self.handles.remove(&self.sub_id);
+        }
+    }
+}
 
 /// 顶层 Manager
 pub struct ShareSyncManager {
@@ -59,6 +144,14 @@ pub struct ShareSyncManager {
     /// 启动期待续跑、但 `resume_interrupted_runs` 还没处理到的订阅。在此集合里的订阅
     /// 不许起新一轮：新一轮开头的 `sweep_residual_subtasks` 会删掉待接管的残留下载。
     pending_resume: DashMap<String, ()>,
+    /// 订阅 ID → 本轮扫描的可取消句柄；run 结束即按 `run_id` 比对移除。
+    scan_handles: DashMap<String, ScanHandle>,
+    /// 订阅 ID → 最近一次已推送的失败通知指纹（见 [`Self::claim_failure_notification`]）。
+    /// 同一故障跨轮次只推一次；干净成功后清除。仅在内存，重启后至多重推一次。
+    failure_notified: DashMap<String, String>,
+    /// `订阅id:账号uid` → 最近一次完整通过的网盘目标校验（见 [`target_verify_due`]）。
+    /// 仅在内存：重启后首轮会重新校验一次。
+    target_verified: DashMap<String, TargetVerifyRecord>,
     /// 持久化层
     persistence: Arc<ShareSyncPersistence>,
     /// 配置文件路径（JSON）
@@ -128,6 +221,13 @@ pub enum TriggerOutcome {
     WokeResuming { run_id: String },
     /// 启动续跑还没处理到该订阅，本次不起新一轮（否则会清掉待接管的残留下载）
     PendingResume,
+}
+
+/// 取消扫描的结果。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CancelOutcome {
+    /// 被取消的那一轮 run_id
+    pub run_id: String,
 }
 
 /// Manager 构造参数
@@ -243,6 +343,9 @@ impl ShareSyncManager {
             running: DashMap::new(),
             resuming: DashMap::new(),
             pending_resume: DashMap::new(),
+            scan_handles: DashMap::new(),
+            failure_notified: DashMap::new(),
+            target_verified: DashMap::new(),
             persistence,
             config_path: cfg.config_path,
             publisher: cfg
@@ -508,11 +611,11 @@ impl ShareSyncManager {
         // 只能靠切页面触发 REST 兜底拉取 —— 表现就是"速度不动，切菜单回来才刷新"。
         let progress_handle = {
             let publisher = Arc::clone(&self.publisher);
-            let transfer = Arc::clone(&tm);
+            let accounts = vec![(owner_uid, Arc::clone(&tm))];
             let rid = run_id.clone();
             let sid = sub_id.clone();
             tokio::spawn(async move {
-                broadcast_subtask_progress(publisher, transfer, rid, sid, owner_uid).await;
+                broadcast_subtask_progress(publisher, accounts, rid, sid, owner_uid).await;
             })
         };
         // 无论从哪条分支退出（跑完 / 硬上限）都要停掉广播器，避免留下永不退出的后台任务。
@@ -711,7 +814,9 @@ impl ShareSyncManager {
             None => "重启续跑：本批下载存在失败项".to_string(),
         };
 
-        let items = self.persistence.list_run_items(run_id).unwrap_or_default();
+        let mut items = self.persistence.list_run_items(run_id).unwrap_or_default();
+        // 被排除条目只是记录（没有执行动作），不参与收尾统计
+        items.retain(|it| it.status != RunItemStatus::Excluded.as_str());
         let mut failed = 0usize;
         let mut completed = 0usize;
         let mut skipped = 0usize;
@@ -784,6 +889,14 @@ impl ShareSyncManager {
         }
 
         // 4) 广播，让前端把这条 run 从「运行中」收掉
+        // 续跑收尾的 item 都来自重启前那一轮的 diff，completed 即实际落地的变更数
+        let notify_summary = DiffSummary {
+            added: completed,
+            failed,
+            ..Default::default()
+        };
+        // 续跑收尾拿不到 resource_skipped，只按 status 判断（与上面推进基线的判据一致）
+        self.notify_run_finished(sub_id, run_id, status, &notify_summary, None, false);
         self.publisher.publish(ShareSyncEvent::RunCompleted {
             run_id: run_id.into(),
             subscription_id: sub_id.into(),
@@ -837,8 +950,11 @@ impl ShareSyncManager {
                 pending: &self.pending_resume,
                 ids: vec![id.clone()],
             };
-            let owner_uid = match self.get_subscription(&id) {
-                Some(s) => s.owner_uid,
+            let (owner_uid, cross_account) = match self.get_subscription(&id) {
+                Some(s) => {
+                    let default_download_uid = self.resolver.default_download_uid().await;
+                    (s.owner_uid, s.is_cross_account(default_download_uid))
+                }
                 None => continue, // 订阅启动后被删,跳过
             };
             // 同账号已确认未就绪：不再逐个订阅干等（期间门禁一直挂着），交给轮询调度兜底。
@@ -887,8 +1003,15 @@ impl ShareSyncManager {
             //
             // fresh 排在 stale 前面：本次刚收编的那条才是进程被杀时真正在飞的活儿，
             // 历史 interrupted 只是它的前身。
+            //
+            // 跨账号订阅不做原地接管（接管只盯所属账号的子任务），直接走下面的清理 + 重跑。
             let mut taken_over = false;
-            for run_id in target.fresh.iter().chain(target.stale.iter()) {
+            let resumable_runs: Vec<&String> = if cross_account {
+                Vec::new()
+            } else {
+                target.fresh.iter().chain(target.stale.iter()).collect()
+            };
+            for run_id in resumable_runs {
                 if let Some(task_ids) = self.probe_resumable_run(&id, run_id, owner_uid).await {
                     let mgr = Arc::clone(&self);
                     let sub = id.clone();
@@ -930,12 +1053,12 @@ impl ShareSyncManager {
                 }
             }
             let cfg_id = share_sync_backup_config_id(&id);
-            if let Some(transfer) = self.resolver.transfer_manager(owner_uid).await {
+            for (uid, transfer) in self.all_transfer_managers(owner_uid).await {
                 let (mem, hist) = transfer.delete_tasks_for_backup_config(&cfg_id).await;
                 if mem > 0 || hist > 0 {
                     info!(
-                        "share_sync 启动续跑: 订阅 {} 已清理上一轮残留（转存内存={}, 历史={}，连带下载/文件夹子任务）",
-                        id, mem, hist
+                        "share_sync 启动续跑: 订阅 {} 已清理上一轮残留（uid={}, 转存内存={}, 历史={}，连带下载/文件夹子任务）",
+                        id, uid, mem, hist
                     );
                 }
             }
@@ -1069,23 +1192,22 @@ impl ShareSyncManager {
         let sub = self
             .get_subscription(id)
             .ok_or_else(|| ShareSyncError::SubscriptionNotFound(id.into()))?;
-        let owner_uid = sub.owner_uid;
-        match self.resolver.transfer_manager(owner_uid).await {
-            Some(tm) => {
-                // 这是「进行中子任务」轮询兜底接口：必须只返回**未到终态**的子任务。
-                // 文件夹下载任务带 backup_config_id 归属后会**持久保留**(完成也不删),
-                // 若不过滤,切换页面后重新拉取会把已完成的文件夹当成「进行中」显示
-                // (前端 REST 路径直接信任后端,不像 WS upsert 那样剔除终态)。
-                // 与前端 SUBTASK_TERMINAL 口径一致,在源头过滤掉终态子任务。
-                let subs = collect_share_sync_subtasks_with_children(&tm, id, owner_uid)
+        // 跨账号订阅：子任务分布在各目标账号上，逐个账号收集后合并。
+        let mut subs: Vec<ShareSyncSubtask> = Vec::new();
+        for (uid, tm) in self.subscription_transfer_managers(&sub).await {
+            // 这是「进行中子任务」轮询兜底接口：必须只返回**未到终态**的子任务。
+            // 文件夹下载任务带 backup_config_id 归属后会**持久保留**(完成也不删),
+            // 若不过滤,切换页面后重新拉取会把已完成的文件夹当成「进行中」显示
+            // (前端 REST 路径直接信任后端,不像 WS upsert 那样剔除终态)。
+            // 与前端 SUBTASK_TERMINAL 口径一致,在源头过滤掉终态子任务。
+            subs.extend(
+                collect_share_sync_subtasks_with_children(&tm, id, uid)
                     .await
                     .into_iter()
-                    .filter(|s| !is_terminal_subtask_status(&s.status))
-                    .collect();
-                Ok(drop_orphan_children(subs))
-            }
-            None => Ok(Vec::new()),
+                    .filter(|s| !is_terminal_subtask_status(&s.status)),
+            );
         }
+        Ok(drop_orphan_children(subs))
     }
 
     pub fn create_subscription(
@@ -1219,6 +1341,18 @@ impl ShareSyncManager {
                 "share-sync: 订阅 {} 连续 {}/{} 次链接失效，自动暂停轮询: {}",
                 id, count, threshold, reason
             );
+            self.notify_share_sync(
+                crate::notification::NotificationKind::ShareSyncLinkInvalid,
+                &sub_clone,
+                None,
+                vec![
+                    format!("连续 {} 次检测到链接失效，已自动暂停轮询", count),
+                    format!("原因：{}", reason),
+                    format!("分享链接：{}", sub_clone.share_url),
+                ],
+                false,
+                None,
+            );
             self.publisher.publish(ShareSyncEvent::StatusChanged {
                 subscription_id: id.into(),
                 enabled: sub_clone.enabled,
@@ -1290,18 +1424,20 @@ impl ShareSyncManager {
             None => return Err(ShareSyncError::SubscriptionNotFound(id.into())),
         };
         self.stop_scheduler_for(id);
+        self.clear_failure_notification(id);
         // DB 删除（级联清理 snapshots/runs）
         let _ = self.persistence.delete_subscription(id);
         // 清理该订阅名下的内部转存/下载任务（带 share-sync:{id} 归属），
         // 否则删订阅后这些任务会成为孤儿（重启被恢复成永远跑不完的隐藏任务 → 脏数据）。
         // 转存管理器会连带清理它持有的下载子任务。
+        // 跨账号订阅的子任务可能落在任一账号上，逐个账号清理。
         let cfg_id = share_sync_backup_config_id(id);
-        if let Some(transfer) = self.resolver.transfer_manager(removed.owner_uid).await {
+        for (uid, transfer) in self.all_transfer_managers(removed.owner_uid).await {
             let (mem, hist) = transfer.delete_tasks_for_backup_config(&cfg_id).await;
             if mem > 0 || hist > 0 {
                 info!(
-                    "share-sync: 删除订阅 {} 已清理内部转存任务（内存={}, 历史={}）",
-                    id, mem, hist
+                    "share-sync: 删除订阅 {} 已清理内部转存任务（uid={}, 内存={}, 历史={}）",
+                    id, uid, mem, hist
                 );
             }
         }
@@ -1423,6 +1559,42 @@ impl ShareSyncManager {
         self.execute_one_with_run_id(id, None).await
     }
 
+    /// 取消**当前这一轮**的扫描。
+    ///
+    /// 只接受「扫描中」阶段：已进入执行阶段一律拒绝（`ScanNotCancellable` → 409），
+    /// 避免取消掉已经开始的转存/下载。
+    ///
+    /// `expected_run_id` 是用户界面上观察到的那一轮。身份比对在阶段 CAS **之前**：
+    /// 不匹配（含迟到的旧请求）即确定性冲突，且不触碰任何令牌，因此不会取消新一轮。
+    pub fn cancel_scan(
+        &self,
+        id: &str,
+        expected_run_id: &str,
+    ) -> Result<CancelOutcome, ShareSyncError> {
+        let handle = self
+            .scan_handles
+            .get(id)
+            .map(|h| h.clone())
+            .ok_or_else(|| {
+                ShareSyncError::ScanNotCancellable("当前没有正在进行的扫描，无法取消".into())
+            })?;
+        // 身份比对先于阶段 CAS：不符时连令牌都不碰。
+        if handle.run_id != expected_run_id {
+            return Err(ShareSyncError::ScanNotCancellable(
+                "扫描轮次已变化，无法取消（请刷新后重试）".into(),
+            ));
+        }
+        if !handle.try_cancel() {
+            return Err(ShareSyncError::ScanNotCancellable(
+                "该轮同步已进入执行阶段，无法取消扫描".into(),
+            ));
+        }
+        handle.token.cancel();
+        Ok(CancelOutcome {
+            run_id: handle.run_id,
+        })
+    }
+
     /// `execute_one` 的内部版本：当 `given_run_id` 为 `Some(rid)` 时，复用预先生成的
     /// run_id（不再重新 mint），跳过 `start_run` / `RunStarted` 广播——用于 `trigger_one`
     /// 这类"已经让前端拿到 run_id"的入口；为 `None` 时由本函数自管整个 run 生命周期。
@@ -1436,7 +1608,7 @@ impl ShareSyncManager {
             debug!("share-sync: 订阅 {} 正在等待启动续跑，跳过本次触发", id);
             if let Some(rid) = given_run_id.as_deref() {
                 let owner_uid = self.get_subscription(id).map(|s| s.owner_uid).unwrap_or(0);
-                self.fail_run(
+                self.fail_run_quiet(
                     rid,
                     id,
                     owner_uid,
@@ -1455,7 +1627,7 @@ impl ShareSyncManager {
             // 不会再走到收尾，需在此 fail_run，避免留下永远 running 的孤儿 run。
             if let Some(rid) = given_run_id.as_deref() {
                 let owner_uid = self.get_subscription(id).map(|s| s.owner_uid).unwrap_or(0);
-                self.fail_run(rid, id, owner_uid, "已有同步任务在执行，已取消本次触发");
+                self.fail_run_quiet(rid, id, owner_uid, "已有同步任务在执行，已取消本次触发");
             }
             return Err(ShareSyncError::AlreadyRunning(id.into()));
         }
@@ -1493,7 +1665,7 @@ impl ShareSyncManager {
                 .unwrap_or_else(|| "分享链接已失效，已暂停轮询；请更新链接后恢复".into());
             // 同上：收尾 trigger_one 预建的 run，避免孤儿 running。
             if let Some(rid) = given_run_id.as_deref() {
-                self.fail_run(rid, id, sub.owner_uid, &reason);
+                self.fail_run_quiet(rid, id, sub.owner_uid, &reason);
             }
             return Err(ShareSyncError::ShareLinkError(reason));
         }
@@ -1528,6 +1700,8 @@ impl ShareSyncManager {
             }
         };
 
+        // 手动「立即同步」（trigger_one 预建 run）强制校验网盘目标；定时轮询按节流规则。
+        let force_target_verify = given_run_id.is_some();
         let run_id = match given_run_id {
             Some(rid) => rid,
             None => {
@@ -1545,8 +1719,19 @@ impl ShareSyncManager {
             }
         };
 
+        // 必须在扫描开始**之前**登记，否则扫描已开始但还不可取消。
+        let scan_handle = ScanHandle::new(run_id.clone());
+        self.scan_handles
+            .insert(id.to_string(), scan_handle.clone());
+
+        // 守卫在收尾时按 `run_id` 只移除本轮登记的句柄。
+        let _scan_handle_guard = ScanHandleGuard {
+            handles: &self.scan_handles,
+            sub_id: id.to_string(),
+            run_id: run_id.clone(),
+        };
+
         // 0) 清掉上一轮遗留的、没人再驱动的内部子任务。
-        //
         // 到这里 `running` 已被本次 run 独占（`resume_run_in_place` 走同一把守卫），
         // 所以此刻还挂在本订阅名下的转存/下载任务必然是**孤儿**：上一轮 run 已经
         // 结束（超时、失败、或进程被杀后没走到启动续跑），没有任何 run 在等它们。
@@ -1624,56 +1809,97 @@ impl ShareSyncManager {
             .persistence
             .update_run_phase(&run_id, RUN_PHASE_SCANNING);
 
-        let (captured, curr_snapshot) = loop {
-            scan_attempt.store(snapshot_attempt + 1, Ordering::Relaxed);
-            let attempt_result = match SnapshotCollector::from_url(
-                netdisk.as_ref(),
-                &sub.share_url,
-                sub.password.clone(),
-                sub.include_paths.clone(),
-                sub.exclude_patterns.clone(),
-                // 列目录抓快照与转存提交共用同一个全局风控限速器
-                self.rate_limiter.clone(),
-            )
-            .await
-            {
-                Ok(collector) => collector
-                    .with_progress(Arc::clone(&scan_sink))
-                    .with_cache(Arc::clone(&scan_cache))
-                    .collect()
-                    .await
-                    .map_err(|e| ("抓取失败", e)),
-                Err(e) => Err(("抓取初始化失败", e)),
+        let (captured, curr_snapshot, excluded_entries) = {
+            let scan_token = scan_handle.token.clone();
+            let collector_token = scan_token.clone();
+            // 用 select 让取消信号与整个扫描 future 竞争，可打断请求、重试退避与限速等待。
+            let outcome = tokio::select! {
+                biased;
+                _ = scan_token.cancelled() => Err(ShareSyncError::ScanCancelled("用户取消扫描".into())),
+                r = async {
+                    loop {
+                        scan_attempt.store(snapshot_attempt + 1, Ordering::Relaxed);
+                        let attempt_result = match SnapshotCollector::from_url(
+                            netdisk.as_ref(),
+                            &sub.share_url,
+                            sub.password.clone(),
+                            sub.include_paths.clone(),
+                            sub.exclude_patterns.clone(),
+                            sub.exclude_regex_patterns.clone(),
+                            sub.exclude_paths.clone(),
+                            sub.include_patterns.clone(),
+                            sub.include_regex_patterns.clone(),
+                            // 列目录抓快照与转存提交共用同一个全局风控限速器
+                            self.rate_limiter.clone(),
+                        )
+                        .await
+                        {
+                            Ok(collector) => collector
+                                .with_progress(Arc::clone(&scan_sink))
+                                .with_cache(Arc::clone(&scan_cache))
+                                .with_cancel(collector_token.clone())
+                                .collect_detailed()
+                                .await
+                                .map_err(|e| ("抓取失败", e)),
+                            Err(e) => Err(("抓取初始化失败", e)),
+                        };
+
+                        match attempt_result {
+                            Ok(t) => break Ok(t),
+                            // 取消不是失败：不再重试，直接以「已取消」收尾
+                            Err((_stage, e)) if matches!(e, ShareSyncError::ScanCancelled(_)) => {
+                                break Err(e)
+                            }
+                            Err((stage, e)) if e.should_retry() && snapshot_attempt < snapshot_max_retries => {
+                                let backoff = snapshot_base_delay_ms.saturating_mul(1u64 << snapshot_attempt);
+                                warn!(
+                                    "share-sync: {} 临时失败，{}ms 后重试 subscription={} run_id={} attempt={}/{} cached_dirs={} err={}",
+                                    stage,
+                                    backoff,
+                                    id,
+                                    run_id,
+                                    snapshot_attempt + 1,
+                                    snapshot_max_retries,
+                                    // 已缓存的目录数 = 下一轮可跳过的请求数，用来观察续爬是否生效
+                                    scan_cache.len(),
+                                    e
+                                );
+                                if backoff > 0 {
+                                    tokio::time::sleep(std::time::Duration::from_millis(backoff)).await;
+                                }
+                                snapshot_attempt += 1;
+                            }
+                            Err((stage, e)) => {
+                                let msg = format!("{}: {}", stage, e);
+                                // 链接确定性失效：不推普通「同步失败」，累计到阈值时
+                                // 由 note_link_failure 推一条「链接失效，已暂停」
+                                if e.is_link_invalid() {
+                                    self.fail_run_quiet(&run_id, id, owner_uid, &msg);
+                                } else {
+                                    self.fail_run(&run_id, id, owner_uid, &msg);
+                                }
+                                self.maybe_note_link_failure(id, &e);
+                                break Err(e);
+                            }
+                        }
+                    }
+                } => r,
             };
 
-            match attempt_result {
-                Ok(t) => break t,
-                Err((stage, e)) if e.should_retry() && snapshot_attempt < snapshot_max_retries => {
-                    let backoff = snapshot_base_delay_ms.saturating_mul(1u64 << snapshot_attempt);
-                    warn!(
-                        "share-sync: {} 临时失败，{}ms 后重试 subscription={} run_id={} attempt={}/{} cached_dirs={} err={}",
-                        stage,
-                        backoff,
-                        id,
-                        run_id,
-                        snapshot_attempt + 1,
-                        snapshot_max_retries,
-                        // 已缓存的目录数 = 下一轮可跳过的请求数，用来观察续爬是否生效
-                        scan_cache.len(),
-                        e
-                    );
-                    if backoff > 0 {
-                        tokio::time::sleep(std::time::Duration::from_millis(backoff)).await;
-                    }
-                    snapshot_attempt += 1;
+            match outcome {
+                Ok(v) => v,
+                Err(ShareSyncError::ScanCancelled(_)) => {
+                    self.finish_cancelled_run(&run_id, id, owner_uid);
+                    return Err(ShareSyncError::ScanCancelled("用户取消扫描".into()));
                 }
-                Err((stage, e)) => {
-                    self.fail_run(&run_id, id, owner_uid, &format!("{}: {}", stage, e));
-                    self.maybe_note_link_failure(id, &e);
-                    return Err(e);
-                }
+                Err(e) => return Err(e),
             }
         };
+        // 扫描刚结束的瞬间可能正好收到取消：此刻还没有 diff / 执行，必须就此终止。
+        if !scan_handle.is_scanning() {
+            self.finish_cancelled_run(&run_id, id, owner_uid);
+            return Err(ShareSyncError::ScanCancelled("用户取消扫描".into()));
+        }
         // 成功抓取到分享内容 → 链接可用，归零失效计数（如曾标记失效也清除）。
         self.clear_link_failure(id);
         let _ = self
@@ -1707,84 +1933,158 @@ impl ShareSyncManager {
 
         let prev = self.persistence.latest_snapshot(id).ok().flatten();
 
-        // 3) diff
-        let mut diff = diff_snapshots(prev.as_ref(), &curr_snapshot);
-        if let Err(e) =
-            augment_diff_with_local_target_state(&sub, prev.as_ref(), &curr_snapshot, &mut diff)
-        {
-            self.fail_run(&run_id, id, owner_uid, &format!("本地目标校验失败: {}", e));
-            return Err(e);
+        // 3) diff（先只比较分享两侧快照）。目标侧缺失补传按执行腿各自校验，
+        // 避免「任一目标缺文件」把共享 diff 标成 modified 后，让已有该文件的
+        // 其它账号目标也走冲突策略（覆盖/新版本）。
+        let diff = diff_snapshots(prev.as_ref(), &curr_snapshot);
+
+        // 被排除规则剔除的条目：只记录（不执行），供运行详情说明「命中了哪条规则」。
+        // 写失败只告警，不影响本轮同步。
+        if !excluded_entries.is_empty() {
+            if let Err(e) = self.persistence.record_excluded_items(
+                &run_id,
+                &excluded_entries,
+                crate::share_sync::persistence::EXCLUDED_ITEMS_CAP,
+            ) {
+                warn!(
+                    "记录被排除条目失败（不影响同步）: run_id={}, error={}",
+                    run_id, e
+                );
+            }
         }
+        drop(excluded_entries);
+
+        // 3.1) 目标侧校验（仍在对比阶段、可取消）：按执行腿算出各自要执行的 diff，
+        //      DiffDetected 据此反映真实要处理的数量。
+        let default_download_uid = self.resolver.default_download_uid().await;
+        let legs = sub.account_legs(default_download_uid);
+        let leg_uids: Vec<u64> = legs.iter().map(|(u, _)| *u).collect();
+        let plans = match self
+            .plan_account_legs(
+                &sub,
+                prev.as_ref(),
+                &curr_snapshot,
+                &diff,
+                legs,
+                &netdisk,
+                &scan_handle,
+                force_target_verify,
+            )
+            .await
+        {
+            Ok(plans) => plans,
+            Err(e @ ShareSyncError::ScanCancelled(_)) => {
+                self.finish_cancelled_run(&run_id, id, owner_uid);
+                return Err(e);
+            }
+            Err(e) => {
+                self.fail_run(&run_id, id, owner_uid, &format!("本地目标校验失败: {}", e));
+                return Err(e);
+            }
+        };
 
         self.publisher.publish(ShareSyncEvent::DiffDetected {
             run_id: run_id.clone(),
             subscription_id: id.into(),
-            added: diff.added.iter().filter(|i| !i.is_dir).count(),
-            modified: diff.modified.iter().filter(|i| !i.new.is_dir).count(),
+            added: plans
+                .iter()
+                .map(|p| p.diff.added.iter().filter(|i| !i.is_dir).count())
+                .max()
+                .unwrap_or_else(|| diff.added.iter().filter(|i| !i.is_dir).count()),
+            modified: plans
+                .iter()
+                .map(|p| p.diff.modified.iter().filter(|i| !i.new.is_dir).count())
+                .max()
+                .unwrap_or_else(|| diff.modified.iter().filter(|i| !i.new.is_dir).count()),
             removed: diff.removed.iter().filter(|i| !i.is_dir).count(),
             owner_uid,
         });
 
         // 4) 执行
+        //
+        // 推进阶段失败说明已被取消：不得执行转存/下载，也不得推进快照基线。
+        if !scan_handle.try_enter_executing() {
+            self.finish_cancelled_run(&run_id, id, owner_uid);
+            return Err(ShareSyncError::ScanCancelled("用户取消扫描".into()));
+        }
         let _ = self
             .persistence
             .update_run_phase(&run_id, RUN_PHASE_EXECUTING);
         // 启动「子任务进度广播器」：run 期间约 1s 推一次 ItemProgress（走 share_sync 频道，
         // 不与自动备份 / 下载管理混淆）。run 结束后 abort。前端 WS 实时刷，REST 轮询兜底。
+        // 跨账号：按目标账号分腿（所有目标都在所属账号上时只有一条腿，走原有路径）。
+        let progress_accounts = self.resolve_transfer_managers(owner_uid, &leg_uids).await;
         let progress_handle = {
             let publisher = Arc::clone(&self.publisher);
-            let transfer = Arc::clone(&transfer);
+            let accounts = progress_accounts.clone();
             let run_id = run_id.clone();
             let subscription_id = id.to_string();
             tokio::spawn(async move {
-                broadcast_subtask_progress(publisher, transfer, run_id, subscription_id, owner_uid)
+                broadcast_subtask_progress(publisher, accounts, run_id, subscription_id, owner_uid)
                     .await;
             })
         };
 
-        let hooks = ProductionHooks {
-            netdisk,
-            transfer,
-            captured: captured.clone(),
-            owner_uid,
-            rate_limiter: Arc::clone(&self.rate_limiter),
-            subscription_id: sub.id.clone(),
+        let single_owner_leg = plans.len() == 1 && plans[0].uid == owner_uid;
+        let verified_records: Vec<(String, String)> =
+            plans.iter().filter_map(|p| p.verified.clone()).collect();
+        let outcome = if single_owner_leg {
+            let plan = &plans[0];
+            let hooks = ProductionHooks {
+                netdisk: Arc::clone(&netdisk),
+                transfer,
+                captured: captured.clone(),
+                owner_uid,
+                rate_limiter: Arc::clone(&self.rate_limiter),
+                subscription_id: sub.id.clone(),
+            };
+            let executor = ShareSyncExecutor::new(&sub, &self.persistence, &hooks)
+                .with_netdisk_repairs(plan.repairs.clone());
+            apply_diff_with_executor(
+                &executor,
+                &run_id,
+                &captured,
+                &plan.diff,
+                &curr_snapshot,
+                &plan.repairs,
+                &plan.existing_target_dirs,
+            )
+            .await
+        } else {
+            info!(
+                "share_sync_route: run_id={} subscription={} cross_account legs={:?}",
+                run_id, sub.id, leg_uids
+            );
+            self.execute_account_legs(
+                &sub,
+                &run_id,
+                &captured,
+                &diff,
+                &curr_snapshot,
+                plans,
+                (netdisk, transfer),
+            )
+            .await
         };
-        let executor = ShareSyncExecutor::new(&sub, &self.persistence, &hooks);
-        // v2 阶段 3:默认走 tree 入口(顶层节点整体提交,目录 fs_id 直传);
-        // 仅当显式 BAIDUPCS_DIR_TRANSFER_ENABLED=0/false 时退回老的单文件路径。
-        // 阶段 4-6 的二分/并行/限速都挂在 tree 入口下。
-        let dir_transfer_enabled = std::env::var("BAIDUPCS_DIR_TRANSFER_ENABLED")
-            .ok()
-            .map(|v| v != "0" && v.to_lowercase() != "false")
-            .unwrap_or(true);
-        let outcome = if dir_transfer_enabled {
-            let (execution_diff, added_dir_ancestors) =
-                execution_diff_with_directory_ancestors(&diff, &curr_snapshot);
-            if added_dir_ancestors > 0 {
-                info!(
-                    "share_sync_tree_prepare: run_id={} subscription={} added_dir_ancestors={}",
-                    run_id, sub.id, added_dir_ancestors
+        // 本轮完全成功才记下「目标已校验」；失败则下一轮继续校验、补传。
+        if outcome.status == RunStatus::Completed && !outcome.resource_skipped {
+            let now = chrono::Utc::now().timestamp();
+            for (key, fingerprint) in verified_records {
+                self.target_verified.insert(
+                    key,
+                    TargetVerifyRecord {
+                        fingerprint,
+                        verified_at: now,
+                    },
                 );
             }
-            info!(
-                "share_sync_route: run_id={} subscription={} mode=tree",
-                run_id, sub.id
-            );
-            executor
-                .apply_with_run_id_tree(run_id.clone(), &captured, &execution_diff)
-                .await
-        } else {
-            executor
-                .apply_with_run_id(run_id.clone(), &captured, &diff)
-                .await
-        };
+        }
 
         // run 结束，停止进度广播器（再补推一帧最终态，确保前端拿到 completed/failed）。
         progress_handle.abort();
         broadcast_subtask_progress_once(
             Arc::clone(&self.publisher),
-            self.resolver.transfer_manager(owner_uid).await,
+            progress_accounts,
             run_id.clone(),
             id.to_string(),
             owner_uid,
@@ -1835,6 +2135,14 @@ impl ShareSyncManager {
                     outcome.diff_summary.failed,
                     outcome.diff_summary.skipped,
                 );
+                self.notify_run_finished(
+                    id,
+                    &outcome.run_id,
+                    outcome.status,
+                    &outcome.diff_summary,
+                    outcome.error.as_deref(),
+                    outcome.resource_skipped,
+                );
                 self.publisher.publish(ShareSyncEvent::RunCompleted {
                     run_id: outcome.run_id.clone(),
                     subscription_id: id.into(),
@@ -1849,6 +2157,11 @@ impl ShareSyncManager {
                 });
             }
             crate::share_sync::types::RunStatus::Failed => {
+                self.notify_run_failed(
+                    id,
+                    &outcome.run_id,
+                    outcome.error.as_deref().unwrap_or("unknown error"),
+                );
                 self.publisher.publish(ShareSyncEvent::RunFailed {
                     run_id: outcome.run_id.clone(),
                     subscription_id: id.into(),
@@ -1869,6 +2182,263 @@ impl ShareSyncManager {
         Ok(outcome)
     }
 
+    /// 解析一组账号的转存管理器：`owner_uid` 在前，其余按给定顺序去重；未就绪的账号跳过。
+    async fn resolve_transfer_managers(
+        &self,
+        owner_uid: u64,
+        uids: &[u64],
+    ) -> Vec<(u64, Arc<TransferManager>)> {
+        let mut seen: Vec<u64> = Vec::with_capacity(uids.len() + 1);
+        let mut out = Vec::new();
+        for &uid in std::iter::once(&owner_uid).chain(uids.iter()) {
+            if seen.contains(&uid) {
+                continue;
+            }
+            seen.push(uid);
+            if let Some(tm) = self.resolver.transfer_manager(uid).await {
+                out.push((uid, tm));
+            }
+        }
+        out
+    }
+
+    /// 订阅当前配置涉及的账号（所属账号 + 各目标账号）的转存管理器
+    async fn subscription_transfer_managers(
+        &self,
+        sub: &ShareSubscription,
+    ) -> Vec<(u64, Arc<TransferManager>)> {
+        let default_download_uid = self.resolver.default_download_uid().await;
+        let uids: Vec<u64> = sub
+            .account_legs(default_download_uid)
+            .into_iter()
+            .map(|(u, _)| u)
+            .collect();
+        self.resolve_transfer_managers(sub.owner_uid, &uids).await
+    }
+
+    /// 所属账号 + 全部已登录账号的转存管理器。
+    ///
+    /// 清理残留时用：目标改过账号 / 默认下载账号变过后，旧账号上的子任务也要收走。
+    async fn all_transfer_managers(&self, owner_uid: u64) -> Vec<(u64, Arc<TransferManager>)> {
+        let uids = self.resolver.known_uids().await;
+        self.resolve_transfer_managers(owner_uid, &uids).await
+    }
+
+    /// 跨账号执行：每个账号一条执行腿，并发执行后合并为一个 run 结果。
+    ///
+    /// - 所属账号的腿复用扫描时的客户端与分享上下文；
+    /// - 其他账号先用**该账号**的客户端访问分享页（+ 验证提取码）拿到自己的
+    ///   `bdstoken` / `randsk`，再在该账号下转存 / 下载；
+    /// - 某账号未登录或访问分享失败只让该腿失败（run 记为部分失败），不影响其他账号；
+    /// - 本地目标所在账号没有网盘目标时，执行器自动按「分享直下」处理
+    ///   （转存到该账号临时目录 → 下载 → 清理）。
+    #[allow(clippy::too_many_arguments)]
+    async fn execute_account_legs(
+        &self,
+        sub: &ShareSubscription,
+        run_id: &str,
+        captured: &CapturedShare,
+        diff: &ShareDiff,
+        curr_snapshot: &ShareSnapshot,
+        plans: Vec<LegPlan>,
+        owner_handles: (Arc<NetdiskClient>, Arc<TransferManager>),
+    ) -> ApplyOutcome {
+        let leg_futures = plans.into_iter().map(|plan| {
+            let owner_handles = owner_handles.clone();
+            async move {
+                let uid = plan.uid;
+                let res = self
+                    .run_account_leg(sub, plan, run_id, captured, curr_snapshot, owner_handles)
+                    .await;
+                if let Err(e) = &res {
+                    warn!(
+                        "share-sync: 跨账号执行腿失败 run_id={} subscription={} uid={}: {}",
+                        run_id, sub.id, uid, e
+                    );
+                }
+                (uid, res)
+            }
+        });
+        let results = futures::future::join_all(leg_futures).await;
+        let outcome = merge_account_leg_outcomes(run_id, diff, results);
+        if let Err(e) = self.persistence.finish_run(
+            run_id,
+            chrono::Utc::now().timestamp(),
+            outcome.status,
+            &outcome.diff_summary,
+            outcome.error.as_deref(),
+        ) {
+            warn!("finish_run 失败: {}", e);
+        }
+        outcome
+    }
+
+    /// 执行一条账号腿（不写 run 终态，由 [`Self::execute_account_legs`] 合并后统一写）
+    #[allow(clippy::too_many_arguments)]
+    async fn run_account_leg(
+        &self,
+        sub: &ShareSubscription,
+        plan: LegPlan,
+        run_id: &str,
+        captured: &CapturedShare,
+        curr_snapshot: &ShareSnapshot,
+        owner_handles: (Arc<NetdiskClient>, Arc<TransferManager>),
+    ) -> Result<ApplyOutcome, String> {
+        let uid = plan.uid;
+        let (netdisk, transfer, leg_captured) = if uid == sub.owner_uid {
+            (owner_handles.0, owner_handles.1, captured.clone())
+        } else {
+            let netdisk = self
+                .resolver
+                .netdisk_client(uid)
+                .await
+                .ok_or_else(|| format!("账号(uid={})未登录，跳过该账号的同步目标", uid))?;
+            let transfer = self
+                .resolver
+                .transfer_manager(uid)
+                .await
+                .ok_or_else(|| format!("账号(uid={})的转存管理器未就绪", uid))?;
+            let collector = SnapshotCollector::from_url(
+                netdisk.as_ref(),
+                &sub.share_url,
+                sub.password.clone(),
+                Vec::new(),
+                Vec::new(),
+                Vec::new(),
+                Vec::new(),
+                Vec::new(),
+                Vec::new(),
+                Arc::clone(&self.rate_limiter),
+            )
+            .await
+            .map_err(|e| format!("账号(uid={})访问分享失败: {}", uid, e))?;
+            let mut leg_captured = collector.captured_share();
+            drop(collector);
+            // 分享本身的标识以扫描时为准（快照里的 fs_id 都基于它）
+            leg_captured.shareid = captured.shareid.clone();
+            leg_captured.uk = captured.uk.clone();
+            (netdisk, transfer, leg_captured)
+        };
+        let mut leg_sub = sub.clone();
+        leg_sub.targets = plan.targets;
+        let hooks = ProductionHooks {
+            netdisk: Arc::clone(&netdisk),
+            transfer,
+            captured: leg_captured.clone(),
+            owner_uid: uid,
+            rate_limiter: Arc::clone(&self.rate_limiter),
+            subscription_id: sub.id.clone(),
+        };
+        let executor = ShareSyncExecutor::new(&leg_sub, &self.persistence, &hooks)
+            .without_run_finalize()
+            .with_item_account((uid != sub.owner_uid).then_some(uid))
+            .with_netdisk_repairs(plan.repairs.clone());
+        Ok(apply_diff_with_executor(
+            &executor,
+            run_id,
+            &leg_captured,
+            &plan.diff,
+            curr_snapshot,
+            &plan.repairs,
+            &plan.existing_target_dirs,
+        )
+        .await)
+    }
+
+    /// 对比阶段：为每条执行腿做目标侧校验，算出该腿实际要执行的 diff。
+    ///
+    /// - 本地目标：每轮检查文件是否在、大小是否一致（本地 stat，开销小）；
+    /// - 网盘目标：要逐目录列举，按 [`target_verify_due`] 节流——目标变化、超过校验间隔、
+    ///   或手动「立即同步」时才列举；列举间隙检查取消，用户取消扫描时返回 `ScanCancelled`。
+    ///
+    /// 本地校验出错（分享路径不安全）时整轮失败，与原先行为一致。
+    #[allow(clippy::too_many_arguments)]
+    async fn plan_account_legs(
+        &self,
+        sub: &ShareSubscription,
+        prev: Option<&ShareSnapshot>,
+        curr: &ShareSnapshot,
+        diff: &ShareDiff,
+        legs: Vec<(u64, Vec<SyncTarget>)>,
+        owner_netdisk: &Arc<NetdiskClient>,
+        scan_handle: &ScanHandle,
+        force_verify: bool,
+    ) -> Result<Vec<LegPlan>, ShareSyncError> {
+        let interval = target_verify_interval_secs();
+        let should_continue = || scan_handle.is_scanning();
+        let mut plans = Vec::with_capacity(legs.len());
+        for (uid, targets) in legs {
+            let mut leg_sub = sub.clone();
+            leg_sub.targets = targets.clone();
+            let mut plan = LegPlan {
+                uid,
+                targets,
+                diff: diff.clone(),
+                repairs: NetdiskRepairPlan::default(),
+                existing_target_dirs: BTreeSet::new(),
+                verified: None,
+            };
+            let local_repaired =
+                augment_diff_with_local_target_state(&leg_sub, prev, curr, &mut plan.diff)?;
+
+            if let Some(fingerprint) = netdisk_target_fingerprint(uid, &leg_sub) {
+                let key = format!("{}:{}", sub.id, uid);
+                let now = chrono::Utc::now().timestamp();
+                let due = {
+                    let record = self.target_verified.get(&key);
+                    target_verify_due(record.as_deref(), &fingerprint, now, interval, force_verify)
+                };
+                let client = if !due {
+                    None
+                } else if uid == sub.owner_uid {
+                    Some(Arc::clone(owner_netdisk))
+                } else {
+                    self.resolver.netdisk_client(uid).await
+                };
+                if let Some(client) = client {
+                    let check = verify_netdisk_targets(
+                        &leg_sub,
+                        curr,
+                        diff,
+                        client.as_ref(),
+                        self.rate_limiter.as_ref(),
+                        &should_continue,
+                    )
+                    .await?;
+                    promote_paths_to_modified(prev, curr, &mut plan.diff, &check.repair_paths());
+                    let has_local = leg_sub
+                        .targets
+                        .iter()
+                        .any(|t| matches!(t, SyncTarget::Local(_)));
+                    plan.repairs = NetdiskRepairPlan {
+                        netdisk_only_paths: if has_local {
+                            check.missing.difference(&local_repaired).cloned().collect()
+                        } else {
+                            BTreeSet::new()
+                        },
+                        keep_in_tree: check
+                            .mismatched
+                            .intersection(&local_repaired)
+                            .cloned()
+                            .collect(),
+                        conflict_paths: check.mismatched.clone(),
+                    };
+                    plan.existing_target_dirs = check.existing_dirs.clone();
+                    if check.list_errors == 0 {
+                        plan.verified = Some((key, fingerprint));
+                    }
+                } else if !due {
+                    debug!(
+                        "share-sync: 网盘目标近期已校验且未变化，本轮跳过目标列举: subscription={} uid={}",
+                        sub.id, uid
+                    );
+                }
+            }
+            plans.push(plan);
+        }
+        Ok(plans)
+    }
+
     /// 清掉某订阅名下没人驱动的内部转存/下载任务（孤儿残留）。
     ///
     /// **调用方必须已持有该订阅的 `running` 守卫**——否则会把正在跑的 run 的子任务
@@ -1877,10 +2447,14 @@ impl ShareSyncManager {
     /// 只删任务记录，不删已下载的本地文件：本轮 diff 会把缺的重新补上，而
     /// `local_file_matches` 对已经落地的文件仍会直接标 Completed，不会白下一遍。
     async fn sweep_residual_subtasks(&self, id: &str, owner_uid: u64) {
-        let Some(transfer) = self.resolver.transfer_manager(owner_uid).await else {
-            return;
-        };
+        // 跨账号订阅的子任务可能落在任一账号上，逐个账号清理
+        for (uid, transfer) in self.all_transfer_managers(owner_uid).await {
+            Self::sweep_residual_subtasks_on(id, uid, &transfer).await;
+        }
+    }
 
+    /// [`Self::sweep_residual_subtasks`] 在单个账号上的实现
+    async fn sweep_residual_subtasks_on(id: &str, owner_uid: u64, transfer: &TransferManager) {
         // 先探测有没有「还没到终态」的残留，有才动手。
         //
         // 健康订阅每个轮询周期都会走到这里，而 `delete_tasks_for_backup_config` 是
@@ -1891,7 +2465,7 @@ impl ShareSyncManager {
         // （前提是 `is_terminal_subtask_status` 认得 `transferred` —— 那是纯网盘腿的
         // 正常终点，漏判的话每轮都会被误认成有残留。）
         let cfg_id = share_sync_backup_config_id(id);
-        let mut residual: Vec<String> = collect_share_sync_subtasks(&transfer, id, owner_uid)
+        let mut residual: Vec<String> = collect_share_sync_subtasks(transfer, id, owner_uid)
             .await
             .into_iter()
             .filter(|s| !is_terminal_subtask_status(&s.status))
@@ -1921,16 +2495,242 @@ impl ShareSyncManager {
 
         let (mem, hist) = transfer.delete_tasks_for_backup_config(&cfg_id).await;
         warn!(
-            "share-sync: 订阅 {} 本轮开始前清理上一轮残留子任务 {} 个（转存内存={}, 历史={}）: {}",
+            "share-sync: 订阅 {} 本轮开始前清理上一轮残留子任务 {} 个（uid={}, 转存内存={}, 历史={}）: {}",
             id,
             residual.len(),
+            owner_uid,
             mem,
             hist,
             residual.join(", ")
         );
     }
 
+    /// 把被用户取消的 run 收尾成 `cancelled`（**不是**失败）。
+    ///
+    /// 取消不是错误：不计链接失效、不重试、不推进快照基线，候选快照一并作废。
+    fn finish_cancelled_run(&self, run_id: &str, sub_id: &str, owner_uid: u64) {
+        let now = chrono::Utc::now().timestamp();
+        // run 行可能还没落库（trigger 预建的行已在库里，这里兜底补一行）
+        let _ = self.persistence.start_run(run_id, sub_id, now);
+        let _ = self.persistence.finish_run(
+            run_id,
+            now,
+            RunStatus::Cancelled,
+            &DiffSummary::default(),
+            None,
+        );
+        // 候选快照作废：取消不会推进基线
+        if let Err(e) = self.persistence.delete_snapshot_for_run(run_id) {
+            warn!("清理候选快照失败: run_id={}, error={}", run_id, e);
+        }
+        self.publisher.publish(ShareSyncEvent::RunCancelled {
+            run_id: run_id.into(),
+            subscription_id: sub_id.into(),
+            owner_uid,
+        });
+    }
+
+    // ===================================================
+    // 消息通知
+    // ===================================================
+
+    /// 推送一条分享同步通知（异步、失败只记日志，见 `crate::notification`）。
+    ///
+    /// `failure_fingerprint` 为 `Some` 时按订阅做跨轮次去重：与上次已推送的失败指纹相同
+    /// 则不推（每轮 run_id 都不同，单靠 `dedup` 挡不住同一故障逐轮重复推送）。
+    fn notify_share_sync(
+        &self,
+        kind: crate::notification::NotificationKind,
+        sub: &ShareSubscription,
+        run_id: Option<&str>,
+        mut lines: Vec<String>,
+        dedup: bool,
+        failure_fingerprint: Option<String>,
+    ) {
+        if !crate::notification::is_kind_enabled(kind) {
+            return;
+        }
+        if let Some(fp) = failure_fingerprint {
+            if !self.claim_failure_notification(&sub.id, fp) {
+                debug!(
+                    "share-sync: 订阅 {} 同一故障已通知过，恢复前不再重复推送",
+                    sub.id
+                );
+                return;
+            }
+            lines.push("该问题恢复前不再重复提醒".to_string());
+        }
+        // 确定要推送后才查文件名（两条带 LIMIT 的轻量查询，走 run_id 索引）；
+        // 没有 run（如链接失效）就没有文件可列
+        let files = match run_id {
+            Some(rid) => self.notification_file_lines(rid),
+            None => Vec::new(),
+        };
+        if !files.is_empty() {
+            lines.push("文件：".to_string());
+            lines.extend(files.iter().cloned());
+        }
+        let targets = describe_targets_for_notification(sub);
+        if !targets.is_empty() {
+            lines.push(format!("同步目标：{}", targets));
+        }
+        lines.push(format!("订阅 ID：{}", sub.id));
+        if let Some(rid) = run_id {
+            lines.push(format!("运行 ID：{}", rid));
+        }
+        let mut n =
+            crate::notification::Notification::new(kind, Some(sub.name.clone()), lines.join("\n"))
+                .with_task_id(sub.id.clone())
+                .with_account(Some(sub.owner_uid))
+                .with_files(files.join("\n"));
+        if dedup {
+            n = n.with_dedup_key(format!("{}:{}", kind.as_str(), run_id.unwrap_or(&sub.id)));
+        }
+        crate::notification::notify(n);
+    }
+
+    /// 通知里列出的文件名行：新增/更新（已落地）优先，其次失败；共列
+    /// `share_sync_file_list_limit` 个，超出追加「等 N 个文件」。上限为 0 时返回空。
+    fn notification_file_lines(&self, run_id: &str) -> Vec<String> {
+        let limit = crate::notification::current_config().share_sync_file_list_limit as usize;
+        if limit == 0 {
+            return Vec::new();
+        }
+        let query = |failed: bool, n: usize| {
+            self.persistence
+                .run_item_paths_for_notification(run_id, failed, n)
+                .unwrap_or_else(|e| {
+                    warn!("读取通知文件列表失败: run_id={}, error={}", run_id, e);
+                    (Vec::new(), 0)
+                })
+        };
+        let (changed, changed_total) = query(false, limit);
+        let (failed, failed_total) = query(true, limit.saturating_sub(changed.len()));
+        format_notification_file_lines(&changed, &failed, changed_total + failed_total)
+    }
+
+    /// 记录本次要推送的失败指纹；与该订阅上次已推送的相同则返回 false（不推）。
+    fn claim_failure_notification(&self, sub_id: &str, fingerprint: String) -> bool {
+        let mut last = self.failure_notified.entry(sub_id.to_string()).or_default();
+        if *last == fingerprint {
+            return false;
+        }
+        *last = fingerprint;
+        true
+    }
+
+    /// 订阅干净成功：清掉失败指纹，下次再出故障重新提醒
+    fn clear_failure_notification(&self, sub_id: &str) {
+        self.failure_notified.remove(sub_id);
+    }
+
+    /// run 正常收尾：
+    /// - 干净成功：清失败指纹；有新增 / 修改 → 「发现更新」，无变化不通知；
+    /// - 部分失败，或因网盘空间 / 本地磁盘不足跳过了子项（`resource_skipped`，此时 run
+    ///   状态仍是 `Completed`，但文件并未落地、基线也不推进）→ 「同步失败」，同一故障只推一次。
+    fn notify_run_finished(
+        &self,
+        sub_id: &str,
+        run_id: &str,
+        status: crate::share_sync::types::RunStatus,
+        summary: &DiffSummary,
+        error: Option<&str>,
+        resource_skipped: bool,
+    ) {
+        use crate::notification::NotificationKind;
+        use crate::share_sync::types::RunStatus;
+        let (added, modified) = (summary.added, summary.modified);
+        let clean = status == RunStatus::Completed && !resource_skipped;
+        if clean {
+            self.clear_failure_notification(sub_id);
+        }
+        let Some(sub) = self.get_subscription(sub_id) else {
+            return;
+        };
+        let error = error.filter(|e| !e.is_empty());
+        if clean {
+            if added + modified == 0 {
+                return;
+            }
+            let mut lines = vec![format!(
+                "新增 {} 个，更新 {} 个，失败 {} 个",
+                added, modified, summary.failed
+            )];
+            if let Some(e) = error {
+                lines.push(format!("错误：{}", e));
+            }
+            self.notify_share_sync(
+                NotificationKind::ShareSyncUpdated,
+                &sub,
+                Some(run_id),
+                lines,
+                true,
+                None,
+            );
+            return;
+        }
+        if !matches!(
+            status,
+            RunStatus::Completed | RunStatus::CompletedWithErrors
+        ) {
+            return;
+        }
+        let (headline, fp_kind) = if status == RunStatus::CompletedWithErrors {
+            ("同步完成但有部分文件失败，下一轮会自动重试", "partial")
+        } else {
+            (
+                "网盘空间或本地磁盘不足，部分文件已跳过，腾出空间后下一轮会自动补齐",
+                "resource",
+            )
+        };
+        let mut lines = vec![
+            headline.to_string(),
+            format!(
+                "本轮变更：新增 {} 个，更新 {} 个；失败 {} 个，跳过 {} 个",
+                added, modified, summary.failed, summary.skipped
+            ),
+        ];
+        if let Some(e) = error {
+            lines.push(format!("错误：{}", e));
+        }
+        self.notify_share_sync(
+            NotificationKind::ShareSyncFailed,
+            &sub,
+            Some(run_id),
+            lines,
+            true,
+            Some(format!("{}:{}", fp_kind, error.unwrap_or(""))),
+        );
+    }
+
+    /// run 失败（同一错误跨轮次只推一次）
+    fn notify_run_failed(&self, sub_id: &str, run_id: &str, err: &str) {
+        let Some(sub) = self.get_subscription(sub_id) else {
+            return;
+        };
+        self.notify_share_sync(
+            crate::notification::NotificationKind::ShareSyncFailed,
+            &sub,
+            Some(run_id),
+            vec![format!("错误：{}", err)],
+            true,
+            Some(format!("failed:{}", err)),
+        );
+    }
+
+    /// 以 Failed 收尾一条 run，并推送「分享同步失败」通知。
     fn fail_run(&self, run_id: &str, sub_id: &str, owner_uid: u64, err: &str) {
+        self.fail_run_inner(run_id, sub_id, owner_uid, err);
+        self.notify_run_failed(sub_id, run_id, err);
+    }
+
+    /// 以 Failed 收尾一条 run，但**不**推送通知：用于「本次触发被跳过」这类
+    /// 非真实失败（已有 run 在跑 / 等待续跑 / 链接已暂停），避免打扰用户。
+    fn fail_run_quiet(&self, run_id: &str, sub_id: &str, owner_uid: u64, err: &str) {
+        self.fail_run_inner(run_id, sub_id, owner_uid, err);
+    }
+
+    fn fail_run_inner(&self, run_id: &str, sub_id: &str, owner_uid: u64, err: &str) {
         use crate::share_sync::types::{DiffSummary, RunStatus};
         let now = chrono::Utc::now().timestamp();
         let _ = self.persistence.start_run(run_id, sub_id, now);
@@ -2026,9 +2826,14 @@ fn should_advance_snapshot_baseline(status: RunStatus) -> bool {
 /// 快照下的**全部子文件**都属于本次变动集(added∪modified)时,才补成整目录转存;否则保留
 /// placeholder,让 tree 回退到逐文件提交,只下变动的那几个文件。首次同步/全新子目录的
 /// 目录项本就在 diff.added 里,不受此判据影响,仍走整目录高效转存。
+///
+/// `existing_target_dirs`：网盘目标校验确认**已存在**的目录（分享侧路径）。往目标已有
+/// 的目录上整目录转存会撞「已存在」而被当成完成，里面缺的文件补不上，因此遇到这些
+/// 目录即停止向上提升（其祖先必然也存在）。
 fn execution_diff_with_directory_ancestors(
     diff: &ShareDiff,
     curr: &ShareSnapshot,
+    existing_target_dirs: &BTreeSet<String>,
 ) -> (ShareDiff, usize) {
     let curr_index = curr.index_by_path();
     let mut existing_paths: BTreeSet<String> = diff
@@ -2056,6 +2861,9 @@ fn execution_diff_with_directory_ancestors(
     for path in action_paths {
         let mut current = parent_netdisk_dir(&path);
         while current != "/" {
+            if existing_target_dirs.contains(&current) {
+                break;
+            }
             if existing_paths.insert(current.clone()) {
                 if let Some(item) = curr_index.get(&current).filter(|item| item.is_dir) {
                     // 仅当整目录子文件全部变动时才整体转存,避免重下未变动文件。
@@ -2205,10 +3013,10 @@ fn no_progress_but_queued<'a>(
 
 /// run_item 是否已到终态（不会再变）。
 ///
-/// 对应 [`RunItemStatus`] 里的 `Completed` / `Failed` / `Skipped`；
+/// 对应 [`RunItemStatus`] 里的 `Completed` / `Failed` / `Skipped` / `Excluded`（只记录不执行）；
 /// `Pending` / `Transferring` / `Downloading` / `Deleting` 都还在途中。
 fn is_terminal_run_item_status(status: &str) -> bool {
-    matches!(status, "completed" | "failed" | "skipped")
+    matches!(status, "completed" | "failed" | "skipped" | "excluded")
 }
 
 /// 文件夹是否「还有活没做完，但一个都没在跑」。
@@ -2372,8 +3180,15 @@ async fn collect_subtasks_impl(
     // 下载段(文件夹):tree 模式整目录转存 + 自动下载会产生文件夹下载任务
     // (backup_config_id==cfg)。其子文件任务带 group_id 不会单独出现在下载管理,
     // 也不走 is_backup 的 get_tasks_by_backup_config,因此在此按文件夹级聚合进度。
+    //
+    // FolderDownloadManager 是全进程单例：只取**本账号**（= `transfer` 所属账号）的
+    // 文件夹，子任务也只在本账号的 DownloadManager 上（跨账号订阅按账号逐个收集时，
+    // 不过滤会把别的账号的文件夹再算一遍，得到速度为 0 的重复假记录）。
     if let Some(fdm) = transfer.folder_download_manager_handle().await {
-        for f in fdm.get_folders_by_backup_config(&cfg).await {
+        for f in fdm
+            .get_folders_by_backup_config_for_owner(&cfg, transfer.owner_uid())
+            .await
+        {
             // 文件夹本身不持有速度，按其子文件任务(group_id==folder.id)的瞬时速度求和。
             //
             // **只统计 `Downloading`**，与 `folder_manager` / `folder_download` handler
@@ -2861,16 +3676,21 @@ fn share_sync_stall_retry_cooldown() -> Duration {
 }
 
 /// 收集当前子任务并逐个推送 `ShareSyncEvent::ItemProgress`（一帧）。
+/// `accounts`：要收集子任务的账号（跨账号订阅有多个）；事件统一按订阅所属账号 `owner_uid` 推送。
 async fn emit_subtask_progress(
     publisher: &Arc<dyn ShareSyncEventPublisher>,
-    transfer: &TransferManager,
+    accounts: &[(u64, Arc<TransferManager>)],
     run_id: &str,
     subscription_id: &str,
     owner_uid: u64,
     reported_terminal: &mut std::collections::HashSet<String>,
 ) {
-    let subs =
-        collect_share_sync_subtasks_with_children(transfer, subscription_id, owner_uid).await;
+    let mut subs = Vec::new();
+    for (uid, transfer) in accounts {
+        subs.extend(
+            collect_share_sync_subtasks_with_children(transfer, subscription_id, *uid).await,
+        );
+    }
     for s in subs {
         // 终态只推一次（见 `broadcast_subtask_progress` 的说明）
         if is_terminal_subtask_status(&s.status) && !reported_terminal.insert(s.task_id.clone()) {
@@ -2897,7 +3717,7 @@ async fn emit_subtask_progress(
 /// 「每个 run 的子任务进度广播器」：约 1s 推一帧，直到被 abort。
 async fn broadcast_subtask_progress(
     publisher: Arc<dyn ShareSyncEventPublisher>,
-    transfer: Arc<TransferManager>,
+    accounts: Vec<(u64, Arc<TransferManager>)>,
     run_id: String,
     subscription_id: String,
     owner_uid: u64,
@@ -2914,7 +3734,7 @@ async fn broadcast_subtask_progress(
         ticker.tick().await;
         emit_subtask_progress(
             &publisher,
-            &transfer,
+            &accounts,
             &run_id,
             &subscription_id,
             owner_uid,
@@ -2927,23 +3747,249 @@ async fn broadcast_subtask_progress(
 /// 补推一帧最终态（run 结束后调用，确保前端拿到 completed/failed 终态）。
 async fn broadcast_subtask_progress_once(
     publisher: Arc<dyn ShareSyncEventPublisher>,
-    transfer: Option<Arc<TransferManager>>,
+    accounts: Vec<(u64, Arc<TransferManager>)>,
     run_id: String,
     subscription_id: String,
     owner_uid: u64,
 ) {
-    if let Some(tm) = transfer {
-        // run 结束后的最终帧：用空集合，保证终态一定会被推出去（前端据此移除）
-        let mut reported_terminal = std::collections::HashSet::new();
-        emit_subtask_progress(
-            &publisher,
-            &tm,
-            &run_id,
-            &subscription_id,
-            owner_uid,
-            &mut reported_terminal,
-        )
-        .await;
+    // run 结束后的最终帧：用空集合，保证终态一定会被推出去（前端据此移除）
+    let mut reported_terminal = std::collections::HashSet::new();
+    emit_subtask_progress(
+        &publisher,
+        &accounts,
+        &run_id,
+        &subscription_id,
+        owner_uid,
+        &mut reported_terminal,
+    )
+    .await;
+}
+
+/// 一条执行腿在对比阶段算好的执行计划
+struct LegPlan {
+    uid: u64,
+    targets: Vec<SyncTarget>,
+    /// 分享侧 diff + 本腿目标侧需补传的未变化文件
+    diff: ShareDiff,
+    /// 网盘目标侧的补传计划（逐个替换 / 只转网盘）
+    repairs: NetdiskRepairPlan,
+    /// 网盘目标上确认已存在的目录（分享侧路径），不得整目录转存
+    existing_target_dirs: BTreeSet<String>,
+    /// 本轮完整列举过网盘目标：`(订阅id:uid, 目标指纹)`，run 成功后记账
+    verified: Option<(String, String)>,
+}
+
+/// 最近一次完整通过的网盘目标校验
+#[derive(Debug, Clone)]
+struct TargetVerifyRecord {
+    fingerprint: String,
+    verified_at: i64,
+}
+
+/// 网盘目标校验的默认间隔：分享侧没变化时，至多每 24 小时列举一次目标目录。
+const DEFAULT_TARGET_VERIFY_INTERVAL_SECS: i64 = 24 * 60 * 60;
+
+/// 校验间隔（秒）。`BAIDUPCS_SHARE_SYNC_TARGET_VERIFY_SECS` 可覆盖，`0` = 每轮都校验。
+fn target_verify_interval_secs() -> i64 {
+    std::env::var("BAIDUPCS_SHARE_SYNC_TARGET_VERIFY_SECS")
+        .ok()
+        .and_then(|v| v.trim().parse::<i64>().ok())
+        .filter(|v| *v >= 0)
+        .unwrap_or(DEFAULT_TARGET_VERIFY_INTERVAL_SECS)
+}
+
+/// 执行腿网盘目标的指纹：账号 + 目标目录 + 生效冲突策略。任何一项变化都要重新校验。
+/// 没有网盘目标时返回 `None`。
+fn netdisk_target_fingerprint(uid: u64, leg_sub: &ShareSubscription) -> Option<String> {
+    let mut parts: Vec<String> = leg_sub
+        .targets
+        .iter()
+        .filter_map(|target| match target {
+            SyncTarget::Netdisk(t) => Some(format!(
+                "{}|{}|{}",
+                uid,
+                normalize_netdisk_path(&t.remote_path),
+                target
+                    .effective_conflict_strategy(leg_sub.conflict_strategy)
+                    .as_str()
+            )),
+            SyncTarget::Local(_) => None,
+        })
+        .collect();
+    if parts.is_empty() {
+        return None;
+    }
+    parts.sort();
+    Some(parts.join(";"))
+}
+
+/// 本轮是否需要列举网盘目标：手动触发、从未校验（含重启后）、目标指纹变化、
+/// 超过校验间隔（或时钟回拨）时需要。
+fn target_verify_due(
+    record: Option<&TargetVerifyRecord>,
+    fingerprint: &str,
+    now: i64,
+    interval_secs: i64,
+    force: bool,
+) -> bool {
+    if force || interval_secs == 0 {
+        return true;
+    }
+    match record {
+        None => true,
+        Some(r) => {
+            r.fingerprint != fingerprint
+                || now < r.verified_at
+                || now - r.verified_at >= interval_secs
+        }
+    }
+}
+
+/// tree 入口的执行 diff：补上可整目录转存的祖先目录。
+///
+/// 网盘目标上需按冲突策略替换、或只转存到网盘的文件不参与整目录提升（前者目录必然
+/// 已存在；后者不能被并进「网盘+本地」合并腿的整目录转存），由执行器单独处理；
+/// 算完祖先后再放回，计数不变。
+fn tree_execution_diff(
+    diff: &ShareDiff,
+    curr_snapshot: &ShareSnapshot,
+    repairs: &NetdiskRepairPlan,
+    existing_target_dirs: &BTreeSet<String>,
+) -> (ShareDiff, usize) {
+    let held_back = |m: &ShareModifiedItem| {
+        repairs.conflict_paths.contains(&m.new.path)
+            || repairs.netdisk_only_paths.contains(&m.new.path)
+    };
+    let mut base = diff.clone();
+    base.modified.retain(|m| !held_back(m));
+    let (mut execution_diff, added_dir_ancestors) =
+        execution_diff_with_directory_ancestors(&base, curr_snapshot, existing_target_dirs);
+    if base.modified.len() != diff.modified.len() {
+        execution_diff
+            .modified
+            .extend(diff.modified.iter().filter(|m| held_back(m)).cloned());
+        execution_diff
+            .modified
+            .sort_by(|a, b| a.old.path.cmp(&b.old.path));
+    }
+    (execution_diff, added_dir_ancestors)
+}
+
+/// 用给定执行器把 diff 应用到目标（tree 入口 / 旧单文件入口二选一）
+async fn apply_diff_with_executor(
+    executor: &ShareSyncExecutor<'_>,
+    run_id: &str,
+    captured: &CapturedShare,
+    diff: &ShareDiff,
+    curr_snapshot: &ShareSnapshot,
+    repairs: &NetdiskRepairPlan,
+    existing_target_dirs: &BTreeSet<String>,
+) -> ApplyOutcome {
+    // v2 阶段 3:默认走 tree 入口(顶层节点整体提交,目录 fs_id 直传);
+    // 仅当显式 BAIDUPCS_DIR_TRANSFER_ENABLED=0/false 时退回老的单文件路径。
+    // 阶段 4-6 的二分/并行/限速都挂在 tree 入口下。
+    let dir_transfer_enabled = std::env::var("BAIDUPCS_DIR_TRANSFER_ENABLED")
+        .ok()
+        .map(|v| v != "0" && v.to_lowercase() != "false")
+        .unwrap_or(true);
+    if dir_transfer_enabled {
+        let (execution_diff, added_dir_ancestors) =
+            tree_execution_diff(diff, curr_snapshot, repairs, existing_target_dirs);
+        if added_dir_ancestors > 0 {
+            info!(
+                "share_sync_tree_prepare: run_id={} added_dir_ancestors={}",
+                run_id, added_dir_ancestors
+            );
+        }
+        info!("share_sync_route: run_id={} mode=tree", run_id);
+        executor
+            .apply_with_run_id_tree(run_id.to_string(), captured, &execution_diff)
+            .await
+    } else {
+        executor
+            .apply_with_run_id(run_id.to_string(), captured, diff)
+            .await
+    }
+}
+
+/// 用某腿的计数覆盖合并结果中的 added/modified/unchanged（取最大需处理数、最小未变化数）。
+fn overlay_leg_repair_counts(summary: &mut DiffSummary, leg: &DiffSummary) {
+    // 测试里构造的空 summary（全 0）不得把分享侧的 unchanged 压成 0。
+    if leg.total == 0 && leg.added == 0 && leg.modified == 0 && leg.unchanged == 0 {
+        return;
+    }
+    summary.added = summary.added.max(leg.added);
+    summary.modified = summary.modified.max(leg.modified);
+    summary.unchanged = summary.unchanged.min(leg.unchanged);
+    summary.total = summary.added + summary.modified + summary.removed + summary.unchanged;
+}
+
+/// 合并跨账号各执行腿的结果为一个 run 结果。
+///
+/// - 新增 / 修改 / 删除 / 未变化等计数默认取自分享侧 diff（各腿相同，只算一次）；
+///   若某腿因目标缺失补传而提高了 added/modified（并降低 unchanged），取各腿的
+///   最大需处理数与最小未变化数，避免「新目标已转存」仍显示整轮一致跳过；
+/// - 失败 / 跳过 / 覆盖数按腿累加；
+/// - 任一腿部分失败或整腿失败（账号未登录、访问分享失败）→ `CompletedWithErrors`，
+///   整腿失败时把本轮待执行的文件数计入失败数；所有腿都整体失败 → `Failed`；
+/// - 资源类跳过（配额 / 磁盘满）任一腿出现即标记，调用方据此不推进快照基线。
+fn merge_account_leg_outcomes(
+    run_id: &str,
+    diff: &ShareDiff,
+    legs: Vec<(u64, Result<ApplyOutcome, String>)>,
+) -> ApplyOutcome {
+    let mut summary = DiffSummary::default();
+    seed_diff_summary(&mut summary, diff);
+    summary.added = diff.added.iter().filter(|i| !i.is_dir).count();
+    summary.modified = diff.modified.iter().filter(|i| !i.new.is_dir).count();
+    summary.removed = diff.removed.iter().filter(|i| !i.is_dir).count();
+    let pending_files = summary.added + summary.modified;
+
+    let mut any_error = false;
+    let mut all_failed = !legs.is_empty();
+    let mut resource_skipped = false;
+    let mut errors: Vec<String> = Vec::new();
+    for (uid, res) in legs {
+        match res {
+            Ok(o) => {
+                if o.status != RunStatus::Failed {
+                    all_failed = false;
+                }
+                overlay_leg_repair_counts(&mut summary, &o.diff_summary);
+                summary.failed += o.diff_summary.failed;
+                summary.skipped += o.diff_summary.skipped;
+                summary.overwritten += o.diff_summary.overwritten;
+                if o.status != RunStatus::Completed {
+                    any_error = true;
+                }
+                resource_skipped |= o.resource_skipped;
+                if let Some(e) = o.error {
+                    errors.push(format!("账号 {}：{}", uid, e));
+                }
+            }
+            Err(e) => {
+                any_error = true;
+                summary.failed += pending_files;
+                errors.push(e);
+            }
+        }
+    }
+    ApplyOutcome {
+        run_id: run_id.to_string(),
+        status: if all_failed {
+            RunStatus::Failed
+        } else if any_error {
+            RunStatus::CompletedWithErrors
+        } else {
+            RunStatus::Completed
+        },
+        diff_summary: summary,
+        error: if errors.is_empty() {
+            None
+        } else {
+            Some(errors.join("；"))
+        },
+        resource_skipped,
     }
 }
 
@@ -3026,8 +4072,12 @@ async fn is_waiting_for_download_slot(tm: &TransferManager, subscription_id: &st
 
     // 文件夹下载段：子任务带 group_id、is_backup=false，不会出现在上面按
     // backup_config 的查询里（见 `DownloadTask::new_with_group`），要单独取
+    // （只看本账号的文件夹：fdm 是全局单例，见 `collect_subtasks_impl`）
     if let Some(fdm) = tm.folder_download_manager_handle().await {
-        for f in fdm.get_folders_by_backup_config(&cfg).await {
+        for f in fdm
+            .get_folders_by_backup_config_for_owner(&cfg, tm.owner_uid())
+            .await
+        {
             statuses.extend(
                 dm.get_tasks_by_group(&f.id)
                     .await
@@ -3038,6 +4088,52 @@ async fn is_waiting_for_download_slot(tm: &TransferManager, subscription_id: &st
     }
 
     no_progress_but_queued(statuses.iter())
+}
+
+/// 把通知文件列表格式化成正文行：`· 文件名`，失败的标「（失败）」；
+/// `total` 超过列出的数量时追加「等 N 个文件」（N 为总数）。
+fn format_notification_file_lines(
+    changed: &[String],
+    failed: &[String],
+    total: usize,
+) -> Vec<String> {
+    fn file_name(path: &str) -> &str {
+        let p = path.trim_end_matches('/');
+        p.rsplit('/').next().filter(|n| !n.is_empty()).unwrap_or(p)
+    }
+    let mut lines: Vec<String> = changed
+        .iter()
+        .map(|p| format!("· {}", file_name(p)))
+        .chain(failed.iter().map(|p| format!("· {}（失败）", file_name(p))))
+        .collect();
+    if !lines.is_empty() && total > lines.len() {
+        lines.push(format!("等 {} 个文件", total));
+    }
+    lines
+}
+
+/// 通知正文里的同步目标描述，如 `网盘 /a；本地 /data/b`
+fn describe_targets_for_notification(sub: &ShareSubscription) -> String {
+    sub.targets
+        .iter()
+        .map(|t| match t {
+            SyncTarget::Netdisk(n) => {
+                match n.account_uid.filter(|u| *u != sub.owner_uid && *u != 0) {
+                    Some(uid) => format!("网盘(uid={}) {}", uid, n.remote_path),
+                    None => format!("网盘 {}", n.remote_path),
+                }
+            }
+            SyncTarget::Local(l) if l.use_default_download_account => {
+                format!("本地 {}（默认下载账号）", l.local_path.display())
+            }
+            SyncTarget::Local(l) => match l.download_uid.filter(|u| *u != sub.owner_uid && *u != 0)
+            {
+                Some(uid) => format!("本地 {}（下载账号 uid={}）", l.local_path.display(), uid),
+                None => format!("本地 {}", l.local_path.display()),
+            },
+        })
+        .collect::<Vec<_>>()
+        .join("；")
 }
 
 #[async_trait]
@@ -3088,6 +4184,8 @@ impl ExecutorHooks for ProductionHooks {
             // （下载段据此走自动备份同款 create_backup_task：隐藏 + 优先级 + 归属）。
             is_internal: true,
             backup_config_id: Some(self.share_sync_backup_config_id()),
+            // 分享同步内部转存：不改「最近保存目录」
+            remember_recent_dir: false,
         };
         let resp = tm
             .create_task(req)
@@ -3251,6 +4349,8 @@ impl ExecutorHooks for ProductionHooks {
             // （下载段据此走自动备份同款 create_backup_task：隐藏 + 优先级 + 归属）。
             is_internal: true,
             backup_config_id: Some(self.share_sync_backup_config_id()),
+            // 分享同步内部转存：不改「最近保存目录」
+            remember_recent_dir: false,
         };
 
         let resp = tm
@@ -3603,6 +4703,8 @@ impl ExecutorHooks for ProductionHooks {
             // （下载段据此走自动备份同款 create_backup_task：隐藏 + 优先级 + 归属）。
             is_internal: true,
             backup_config_id: Some(self.share_sync_backup_config_id()),
+            // 分享同步内部转存：不改「最近保存目录」
+            remember_recent_dir: false,
         };
         let resp = tm
             .create_task(req)
@@ -3698,6 +4800,8 @@ impl ExecutorHooks for ProductionHooks {
             // （下载段据此走自动备份同款 create_backup_task：隐藏 + 优先级 + 归属）。
             is_internal: true,
             backup_config_id: Some(self.share_sync_backup_config_id()),
+            // 分享同步内部转存：不改「最近保存目录」
+            remember_recent_dir: false,
         };
 
         let resp = tm
@@ -3890,12 +4994,408 @@ fn is_netdisk_not_found_error(msg: &str) -> bool {
         || msg.contains("文件不存在")
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct NetdiskListedFile {
+    path: String,
+    name: String,
+    is_dir: bool,
+    size: u64,
+}
+
+/// `Ok(None)`：目录不存在；`Ok(Some)`：列举成功；`Err`：列举失败，该目录保守跳过、不批量补传。
+type NetdiskDirListing = Result<Option<Vec<NetdiskListedFile>>, String>;
+
+fn action_paths_from_diff(diff: &ShareDiff) -> BTreeSet<String> {
+    diff.added
+        .iter()
+        .map(|item| item.path.clone())
+        .chain(diff.modified.iter().map(|item| item.new.path.clone()))
+        .chain(diff.removed.iter().map(|item| item.path.clone()))
+        .collect()
+}
+
+fn promote_unchanged_to_modified(
+    prev_map: &BTreeMap<String, &ShareSnapshotItem>,
+    item: &ShareSnapshotItem,
+    diff: &mut ShareDiff,
+    action_paths: &mut BTreeSet<String>,
+) {
+    let old = prev_map
+        .get(&item.path)
+        .map(|item| (*item).clone())
+        .unwrap_or_else(|| item.clone());
+    diff.modified.push(ShareModifiedItem {
+        old,
+        new: item.clone(),
+    });
+    action_paths.insert(item.path.clone());
+    diff.unchanged_count = diff.unchanged_count.saturating_sub(1);
+}
+
+/// 网盘目标上与分享文件同名的条目在目录列举结果里的状态
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum NetdiskEntryState {
+    /// 大小一致的同名文件
+    Matching,
+    /// 同名文件但大小不一致
+    SizeMismatch,
+    /// 同名目录（无法用文件替换）
+    DirConflict,
+    /// 没有同名条目
+    Missing,
+}
+
+fn netdisk_listing_entry_state(
+    entries: &[NetdiskListedFile],
+    dest: &str,
+    expected_size: u64,
+) -> NetdiskEntryState {
+    let name = basename_netdisk_path(dest);
+    let same_name: Vec<&NetdiskListedFile> = entries
+        .iter()
+        .filter(|entry| entry.path == dest || entry.name == name)
+        .collect();
+    if same_name
+        .iter()
+        .any(|entry| !entry.is_dir && entry.size == expected_size)
+    {
+        NetdiskEntryState::Matching
+    } else if same_name.iter().any(|entry| !entry.is_dir) {
+        NetdiskEntryState::SizeMismatch
+    } else if !same_name.is_empty() {
+        NetdiskEntryState::DirConflict
+    } else {
+        NetdiskEntryState::Missing
+    }
+}
+
+/// 网盘目标校验（单条执行腿）的结果
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+struct NetdiskTargetCheck {
+    /// 目标上缺失的未变化文件（可直接转存：不会与已有文件冲突）
+    missing: BTreeSet<String>,
+    /// 目标上有同名文件但大小不一致（需按冲突策略逐个替换；策略为「跳过」时不纳入）
+    mismatched: BTreeSet<String>,
+    /// 目标上确认存在的目录（分享侧路径）。这些目录不得再被整目录转存。
+    existing_dirs: BTreeSet<String>,
+    /// 列举失败的目录数（>0 时本轮校验不算完整）
+    list_errors: usize,
+    /// 目标上同名路径是目录的文件数（只告警，不补传，避免每轮失败）
+    dir_conflicts: usize,
+}
+
+impl NetdiskTargetCheck {
+    fn repair_paths(&self) -> BTreeSet<String> {
+        self.missing.union(&self.mismatched).cloned().collect()
+    }
+}
+
+/// 按目录列举结果，找出本执行腿网盘目标上缺失或大小不一致的「未变化」文件。
+fn check_netdisk_listings(
+    sub: &ShareSubscription,
+    curr: &ShareSnapshot,
+    diff: &ShareDiff,
+    listings: &BTreeMap<String, NetdiskDirListing>,
+) -> NetdiskTargetCheck {
+    let mut check = NetdiskTargetCheck::default();
+    let targets: Vec<(&crate::share_sync::config::NetdiskTarget, ConflictStrategy)> = sub
+        .targets
+        .iter()
+        .filter_map(|target| match target {
+            SyncTarget::Netdisk(t) => {
+                Some((t, target.effective_conflict_strategy(sub.conflict_strategy)))
+            }
+            SyncTarget::Local(_) => None,
+        })
+        .collect();
+    if targets.is_empty() {
+        return check;
+    }
+    check.list_errors = listings.values().filter(|l| l.is_err()).count();
+    for (t, _) in &targets {
+        let root = normalize_netdisk_path(&t.remote_path);
+        for (dir, listing) in listings {
+            if !matches!(listing, Ok(Some(_))) {
+                continue;
+            }
+            let rel = if *dir == root {
+                ""
+            } else if let Some(rel) = dir.strip_prefix(&format!("{}/", root.trim_end_matches('/')))
+            {
+                rel
+            } else {
+                continue;
+            };
+            let mut share_dir = format!("/{}", rel);
+            while share_dir != "/" && check.existing_dirs.insert(share_dir.clone()) {
+                share_dir = parent_netdisk_dir(&share_dir);
+            }
+        }
+    }
+
+    let action_paths = action_paths_from_diff(diff);
+    for item in curr.items.iter().filter(|item| !item.is_dir) {
+        if action_paths.contains(&item.path) {
+            continue;
+        }
+        let mut missing = false;
+        let mut mismatched = false;
+        for (t, strategy) in &targets {
+            let dest = join_netdisk_path(&t.remote_path, item.path.trim_start_matches('/'));
+            let parent = parent_netdisk_dir(&dest);
+            match listings.get(&parent) {
+                None | Some(Err(_)) => {}
+                Some(Ok(None)) => missing = true,
+                Some(Ok(Some(entries))) => {
+                    match netdisk_listing_entry_state(entries, &dest, item.size) {
+                        NetdiskEntryState::Matching => {}
+                        NetdiskEntryState::Missing => missing = true,
+                        // 「跳过」策略本来就不会替换已有文件，纳入只会每轮白跑一遍
+                        NetdiskEntryState::SizeMismatch => {
+                            if *strategy != ConflictStrategy::Skip {
+                                mismatched = true;
+                            }
+                        }
+                        NetdiskEntryState::DirConflict => {
+                            check.dir_conflicts += 1;
+                            warn!(
+                                "share-sync: 网盘目标同名路径是目录，无法补传该文件，请手动处理: subscription={} path={}",
+                                sub.id, dest
+                            );
+                        }
+                    }
+                }
+            }
+        }
+        if mismatched {
+            check.mismatched.insert(item.path.clone());
+        } else if missing {
+            check.missing.insert(item.path.clone());
+        }
+    }
+    check
+}
+
+/// 把给定路径的「未变化」文件提升为 modified（已在 diff 里的跳过）。返回提升数。
+fn promote_paths_to_modified(
+    prev: Option<&ShareSnapshot>,
+    curr: &ShareSnapshot,
+    diff: &mut ShareDiff,
+    paths: &BTreeSet<String>,
+) -> usize {
+    if paths.is_empty() {
+        return 0;
+    }
+    let prev_map = prev.map(|snap| snap.index_by_path()).unwrap_or_default();
+    let mut action_paths = action_paths_from_diff(diff);
+    let mut promoted = 0usize;
+    for item in curr.items.iter().filter(|item| !item.is_dir) {
+        if !paths.contains(&item.path) || action_paths.contains(&item.path) {
+            continue;
+        }
+        promote_unchanged_to_modified(&prev_map, item, diff, &mut action_paths);
+        promoted += 1;
+    }
+    if promoted > 0 {
+        diff.modified.sort_by(|a, b| a.old.path.cmp(&b.old.path));
+    }
+    promoted
+}
+
+/// 测试用：校验 + 提升一步完成
+#[cfg(test)]
+fn augment_diff_with_netdisk_listings(
+    sub: &ShareSubscription,
+    prev: Option<&ShareSnapshot>,
+    curr: &ShareSnapshot,
+    diff: &mut ShareDiff,
+    listings: &BTreeMap<String, NetdiskDirListing>,
+) -> NetdiskTargetCheck {
+    let check = check_netdisk_listings(sub, curr, diff, listings);
+    promote_paths_to_modified(prev, curr, diff, &check.repair_paths());
+    check
+}
+
+fn collect_netdisk_parent_dirs(
+    sub: &ShareSubscription,
+    curr: &ShareSnapshot,
+    diff: &ShareDiff,
+) -> BTreeSet<String> {
+    let action_paths = action_paths_from_diff(diff);
+    let mut parents = BTreeSet::new();
+    for target in &sub.targets {
+        let SyncTarget::Netdisk(t) = target else {
+            continue;
+        };
+        for item in curr.items.iter().filter(|item| !item.is_dir) {
+            if action_paths.contains(&item.path) {
+                continue;
+            }
+            let dest = join_netdisk_path(&t.remote_path, item.path.trim_start_matches('/'));
+            parents.insert(parent_netdisk_dir(&dest));
+        }
+    }
+    parents
+}
+
+async fn list_netdisk_dir_entries(
+    client: &NetdiskClient,
+    dir: &str,
+    rate_limiter: &crate::share_sync::rate_limit::QuotaLimiter,
+) -> NetdiskDirListing {
+    let dir = normalize_netdisk_path(dir);
+    let mut page = 1u32;
+    let page_size = 1000u32;
+    let mut entries = Vec::new();
+    loop {
+        rate_limiter.acquire().await;
+        let resp = match client.get_file_list(&dir, page, page_size).await {
+            Ok(resp) => resp,
+            Err(e) => {
+                let msg = e.to_string();
+                if is_netdisk_not_found_error(&msg) {
+                    return Ok(None);
+                }
+                return Err(msg);
+            }
+        };
+        let batch_len = resp.list.len();
+        for f in resp.list {
+            entries.push(NetdiskListedFile {
+                path: normalize_netdisk_path(&f.path),
+                name: f.server_filename,
+                is_dir: f.isdir == 1,
+                size: f.size,
+            });
+        }
+        if batch_len < page_size as usize {
+            return Ok(Some(entries));
+        }
+        page += 1;
+        if page > 10_000 {
+            return Err(format!("列举网盘目标分页超过安全上限: parent={}", dir));
+        }
+    }
+}
+
+/// 从已列举的祖先目录推断 `dir` 是否必然不存在：最近的已知祖先不存在，或其列举结果里
+/// 没有通往 `dir` 的子目录，就不必再发请求。无法推断时返回 `None`。
+fn infer_missing_from_ancestors(
+    dir: &str,
+    listings: &BTreeMap<String, NetdiskDirListing>,
+) -> Option<NetdiskDirListing> {
+    let mut child = dir.to_string();
+    let mut current = parent_netdisk_dir(dir);
+    loop {
+        if let Some(listing) = listings.get(&current) {
+            return match listing {
+                Ok(None) => Some(Ok(None)),
+                Ok(Some(entries)) => {
+                    let name = basename_netdisk_path(&child);
+                    let has_dir = entries
+                        .iter()
+                        .any(|e| e.is_dir && (e.path == child || e.name == name));
+                    (!has_dir).then_some(Ok(None))
+                }
+                Err(_) => None,
+            };
+        }
+        if current == "/" {
+            return None;
+        }
+        child = current.clone();
+        current = parent_netdisk_dir(&current);
+    }
+}
+
+/// 逐个列举待校验的父目录（先列目标根目录以便短路），已知祖先缺失的直接推断为缺失。
+/// `should_continue` 返回 false（用户取消扫描）时立即中止。
+async fn list_netdisk_parent_dirs<F, Fut>(
+    parents: BTreeSet<String>,
+    roots: BTreeSet<String>,
+    mut list: F,
+    should_continue: &(dyn Fn() -> bool + Send + Sync),
+) -> Result<BTreeMap<String, NetdiskDirListing>, ShareSyncError>
+where
+    F: FnMut(String) -> Fut,
+    Fut: std::future::Future<Output = NetdiskDirListing>,
+{
+    let mut listings: BTreeMap<String, NetdiskDirListing> = BTreeMap::new();
+    if parents.is_empty() {
+        return Ok(listings);
+    }
+    let mut dirs = parents;
+    // 只有一个父目录时直接列它即可；多个时先列根目录，缺失的一级子目录可整枝短路。
+    if dirs.len() > 1 {
+        dirs.extend(roots);
+    }
+    // BTreeSet 字典序保证祖先先于后代
+    for dir in dirs {
+        if let Some(inferred) = infer_missing_from_ancestors(&dir, &listings) {
+            listings.insert(dir, inferred);
+            continue;
+        }
+        if !should_continue() {
+            return Err(ShareSyncError::ScanCancelled("用户取消扫描".into()));
+        }
+        let listed = list(dir.clone()).await;
+        listings.insert(dir, listed);
+    }
+    Ok(listings)
+}
+
+/// 列举本执行腿的网盘目标，找出需要补传的未变化文件
+async fn verify_netdisk_targets(
+    sub: &ShareSubscription,
+    curr: &ShareSnapshot,
+    share_diff: &ShareDiff,
+    client: &NetdiskClient,
+    rate_limiter: &crate::share_sync::rate_limit::QuotaLimiter,
+    should_continue: &(dyn Fn() -> bool + Send + Sync),
+) -> Result<NetdiskTargetCheck, ShareSyncError> {
+    let parents = collect_netdisk_parent_dirs(sub, curr, share_diff);
+    let roots: BTreeSet<String> = sub
+        .targets
+        .iter()
+        .filter_map(|t| match t {
+            SyncTarget::Netdisk(t) => Some(normalize_netdisk_path(&t.remote_path)),
+            SyncTarget::Local(_) => None,
+        })
+        .collect();
+    let listings = list_netdisk_parent_dirs(
+        parents,
+        roots,
+        |dir| async move { list_netdisk_dir_entries(client, &dir, rate_limiter).await },
+        should_continue,
+    )
+    .await?;
+    for (dir, listed) in &listings {
+        if let Err(msg) = listed {
+            warn!(
+                "share-sync: 列举网盘目标目录失败，该目录下未变化文件本轮不补传（避免误批量转存）: subscription={} dir={} error={}",
+                sub.id, dir, msg
+            );
+        }
+    }
+    let check = check_netdisk_listings(sub, curr, share_diff, &listings);
+    if !check.missing.is_empty() || !check.mismatched.is_empty() {
+        info!(
+            "share-sync: 网盘目标校验发现缺失 {} 个、大小不一致 {} 个文件，已纳入 modified diff: subscription={} listed_dirs={}",
+            check.missing.len(),
+            check.mismatched.len(),
+            sub.id,
+            listings.len()
+        );
+    }
+    Ok(check)
+}
+
 fn augment_diff_with_local_target_state(
     sub: &ShareSubscription,
     prev: Option<&ShareSnapshot>,
     curr: &ShareSnapshot,
     diff: &mut ShareDiff,
-) -> Result<(), ShareSyncError> {
+) -> Result<BTreeSet<String>, ShareSyncError> {
     let local_roots: Vec<&Path> = sub
         .targets
         .iter()
@@ -3905,7 +5405,7 @@ fn augment_diff_with_local_target_state(
         })
         .collect();
     if local_roots.is_empty() {
-        return Ok(());
+        return Ok(BTreeSet::new());
     }
 
     let prev_map = prev.map(|snap| snap.index_by_path()).unwrap_or_default();
@@ -3917,7 +5417,7 @@ fn augment_diff_with_local_target_state(
         .chain(diff.removed.iter().map(|item| item.path.clone()))
         .collect();
 
-    let mut repaired = 0usize;
+    let mut repaired_paths: BTreeSet<String> = BTreeSet::new();
     for item in curr.items.iter().filter(|item| !item.is_dir) {
         if action_paths.contains(&item.path) {
             continue;
@@ -3946,9 +5446,10 @@ fn augment_diff_with_local_target_state(
         });
         action_paths.insert(item.path.clone());
         diff.unchanged_count = diff.unchanged_count.saturating_sub(1);
-        repaired += 1;
+        repaired_paths.insert(item.path.clone());
     }
 
+    let repaired = repaired_paths.len();
     if repaired > 0 {
         diff.modified.sort_by(|a, b| a.old.path.cmp(&b.old.path));
         info!(
@@ -3957,7 +5458,7 @@ fn augment_diff_with_local_target_state(
         );
     }
 
-    Ok(())
+    Ok(repaired_paths)
 }
 
 #[cfg(test)]
@@ -4350,6 +5851,8 @@ mod tests {
                 local_path: std::env::temp_dir(),
                 conflict_strategy: None,
                 mode: crate::share_sync::config::LocalSyncMode::ShareDirect,
+                download_uid: None,
+                use_default_download_account: false,
             })],
         )
     }
@@ -4668,7 +6171,7 @@ mod tests {
             ],
         );
         let diff = diff_snapshots(None, &curr); // prev=None → 全部 added（含目录项 /d）
-        let (out, _added) = execution_diff_with_directory_ancestors(&diff, &curr);
+        let (out, _added) = execution_diff_with_directory_ancestors(&diff, &curr, &BTreeSet::new());
         // /d 已在 added 里（目录项），整目录转存可用。
         assert!(out.added.iter().any(|i| i.path == "/d" && i.is_dir));
     }
@@ -4698,7 +6201,7 @@ mod tests {
         assert_eq!(diff.added.len(), 1);
         assert_eq!(diff.added[0].path, "/d/c");
 
-        let (out, added) = execution_diff_with_directory_ancestors(&diff, &curr);
+        let (out, added) = execution_diff_with_directory_ancestors(&diff, &curr, &BTreeSet::new());
         // 不补 /d（含未变动文件），added 集合里不应出现目录 /d。
         assert_eq!(added, 0, "含未变动文件的目录不应被补成整目录转存");
         assert!(!out.added.iter().any(|i| i.path == "/d"));
@@ -4769,6 +6272,8 @@ mod tests {
                 local_path: dir.path().to_path_buf(),
                 conflict_strategy: None,
                 mode: crate::share_sync::config::LocalSyncMode::ShareDirect,
+                download_uid: None,
+                use_default_download_account: false,
             })],
         );
         let items = vec![
@@ -4797,6 +6302,8 @@ mod tests {
                 local_path: dir.path().to_path_buf(),
                 conflict_strategy: None,
                 mode: crate::share_sync::config::LocalSyncMode::ShareDirect,
+                download_uid: None,
+                use_default_download_account: false,
             })],
         );
         let item = ShareSnapshotItem::new("/nested/a.csv", "a.csv", 1, 4, false);
@@ -4813,6 +6320,279 @@ mod tests {
         assert_eq!(diff.unchanged_count, 0);
     }
 
+    /// 审查 A1：目标目录已存在、只缺其中的文件时，不得把该目录提升为整目录转存
+    /// （百度会返回「已存在」而被当成完成，缺的文件永远补不上）；缺失文件按文件级补传。
+    #[test]
+    fn test_netdisk_missing_file_in_existing_dir_is_not_promoted_to_dir_transfer() {
+        let sub = netdisk_sub("/backup");
+        let d = ShareSnapshotItem::new("/dir", "dir", 10, 0, true);
+        let b = ShareSnapshotItem::new("/dir/b.csv", "b.csv", 11, 4, false);
+        let prev = ShareSnapshot::with_items(&sub.id, vec![d.clone(), b.clone()]);
+        let curr = ShareSnapshot::with_items(&sub.id, vec![d, b]);
+        let mut diff = diff_snapshots(Some(&prev), &curr);
+        let mut listings = BTreeMap::new();
+        listings.insert("/backup/dir".into(), Ok(Some(vec![])));
+        let check =
+            augment_diff_with_netdisk_listings(&sub, Some(&prev), &curr, &mut diff, &listings);
+        assert!(check.missing.contains("/dir/b.csv"));
+        assert!(check.existing_dirs.contains("/dir"));
+
+        let (exec, added) =
+            execution_diff_with_directory_ancestors(&diff, &curr, &check.existing_dirs);
+        assert_eq!(added, 0, "已存在的目标目录被整目录转存: {:?}", exec.added);
+        assert!(exec.modified.iter().any(|m| m.new.path == "/dir/b.csv"));
+    }
+
+    /// 逐个替换 / 只转网盘的文件不参与整目录提升，但仍留在执行 diff 里（计数不变）
+    #[test]
+    fn test_tree_execution_diff_holds_back_repair_items_from_dir_promotion() {
+        let sub = netdisk_sub("/backup");
+        let d = ShareSnapshotItem::new("/d", "d", 10, 0, true);
+        let x = ShareSnapshotItem::new("/d/x", "x", 11, 1, false);
+        let y = ShareSnapshotItem::new("/d/y", "y", 12, 1, false);
+        let curr = ShareSnapshot::with_items(&sub.id, vec![d, x.clone(), y.clone()]);
+        let diff = ShareDiff {
+            added: vec![],
+            removed: vec![],
+            modified: vec![
+                ShareModifiedItem {
+                    old: x.clone(),
+                    new: x,
+                },
+                ShareModifiedItem {
+                    old: y.clone(),
+                    new: y,
+                },
+            ],
+            unchanged_count: 0,
+        };
+        let (_, promoted) = tree_execution_diff(
+            &diff,
+            &curr,
+            &NetdiskRepairPlan::default(),
+            &BTreeSet::new(),
+        );
+        assert_eq!(promoted, 1, "对照：不保留时 /d 会被整目录提升");
+
+        let repairs = NetdiskRepairPlan {
+            conflict_paths: BTreeSet::from(["/d/x".to_string()]),
+            netdisk_only_paths: BTreeSet::from(["/d/y".to_string()]),
+            ..Default::default()
+        };
+        let (exec, promoted) = tree_execution_diff(&diff, &curr, &repairs, &BTreeSet::new());
+        assert_eq!(promoted, 0);
+        assert!(exec.added.is_empty());
+        let paths: Vec<&str> = exec.modified.iter().map(|m| m.new.path.as_str()).collect();
+        assert_eq!(paths, vec!["/d/x", "/d/y"]);
+    }
+
+    /// 目标上整个目录都不存在时仍可整目录转存（新目标的高效路径不变）
+    #[test]
+    fn test_netdisk_missing_dir_still_allows_dir_transfer() {
+        let sub = netdisk_sub("/backup");
+        let d = ShareSnapshotItem::new("/dir", "dir", 10, 0, true);
+        let b = ShareSnapshotItem::new("/dir/b.csv", "b.csv", 11, 4, false);
+        let a = ShareSnapshotItem::new("/a.csv", "a.csv", 12, 1, false);
+        let prev = ShareSnapshot::with_items(&sub.id, vec![a.clone(), d.clone(), b.clone()]);
+        let curr = ShareSnapshot::with_items(&sub.id, vec![a, d, b]);
+        let mut diff = diff_snapshots(Some(&prev), &curr);
+        let mut listings = BTreeMap::new();
+        listings.insert(
+            "/backup".into(),
+            Ok(Some(vec![listed_file("/backup/a.csv", 1)])),
+        );
+        listings.insert("/backup/dir".into(), Ok(None));
+        let check =
+            augment_diff_with_netdisk_listings(&sub, Some(&prev), &curr, &mut diff, &listings);
+        assert_eq!(check.missing, BTreeSet::from(["/dir/b.csv".to_string()]));
+        assert!(!check.existing_dirs.contains("/dir"));
+        let (exec, added) =
+            execution_diff_with_directory_ancestors(&diff, &curr, &check.existing_dirs);
+        assert_eq!(added, 1);
+        assert!(exec.added.iter().any(|i| i.path == "/dir"));
+    }
+
+    /// 审查 A2：大小不一致的同名文件进 `mismatched`（交给执行器按冲突策略逐个替换），
+    /// 与纯缺失分开；「跳过」策略下不纳入（避免每轮白跑）；同名目录只告警不纳入。
+    #[test]
+    fn test_netdisk_check_classifies_mismatch_skip_and_dir_conflict() {
+        let mut sub = netdisk_sub("/backup");
+        let items = vec![
+            ShareSnapshotItem::new("/a.csv", "a.csv", 1, 4, false),
+            ShareSnapshotItem::new("/b.csv", "b.csv", 2, 4, false),
+            ShareSnapshotItem::new("/c.csv", "c.csv", 3, 4, false),
+        ];
+        let prev = ShareSnapshot::with_items(&sub.id, items.clone());
+        let curr = ShareSnapshot::with_items(&sub.id, items);
+        let diff = diff_snapshots(Some(&prev), &curr);
+        let mut c_dir = listed_file("/backup/c.csv", 0);
+        c_dir.is_dir = true;
+        let mut listings = BTreeMap::new();
+        listings.insert(
+            "/backup".into(),
+            Ok(Some(vec![listed_file("/backup/a.csv", 3), c_dir])),
+        );
+
+        let check = check_netdisk_listings(&sub, &curr, &diff, &listings);
+        assert_eq!(check.mismatched, BTreeSet::from(["/a.csv".to_string()]));
+        assert_eq!(check.missing, BTreeSet::from(["/b.csv".to_string()]));
+        assert_eq!(check.dir_conflicts, 1);
+
+        sub.conflict_strategy = ConflictStrategy::Skip;
+        let check = check_netdisk_listings(&sub, &curr, &diff, &listings);
+        assert!(check.mismatched.is_empty(), "跳过策略不应纳入大小不一致项");
+        assert_eq!(check.missing, BTreeSet::from(["/b.csv".to_string()]));
+    }
+
+    /// 审查 A3：目标根目录缺失时整枝短路，只发一次列举请求
+    #[test]
+    fn test_list_netdisk_parent_dirs_short_circuits_missing_root() {
+        let calls = std::sync::Mutex::new(Vec::<String>::new());
+        let parents = BTreeSet::from([
+            "/backup/a".to_string(),
+            "/backup/a/b".to_string(),
+            "/backup/c".to_string(),
+        ]);
+        let listings = futures::executor::block_on(list_netdisk_parent_dirs(
+            parents,
+            BTreeSet::from(["/backup".to_string()]),
+            |dir| {
+                calls.lock().unwrap().push(dir);
+                async { Ok(None) }
+            },
+            &|| true,
+        ))
+        .unwrap();
+        assert_eq!(*calls.lock().unwrap(), vec!["/backup".to_string()]);
+        assert_eq!(listings.len(), 4);
+        assert!(listings.values().all(|l| matches!(l, Ok(None))));
+    }
+
+    /// 祖先已列举且不含该子目录时推断缺失；存在的子目录照常列举
+    #[test]
+    fn test_list_netdisk_parent_dirs_infers_missing_child_dirs() {
+        let calls = std::sync::Mutex::new(Vec::<String>::new());
+        let mut sub_a = listed_file("/backup/a", 0);
+        sub_a.is_dir = true;
+        let parents = BTreeSet::from([
+            "/backup/a".to_string(),
+            "/backup/x".to_string(),
+            "/backup/x/y".to_string(),
+        ]);
+        let listings = futures::executor::block_on(list_netdisk_parent_dirs(
+            parents,
+            BTreeSet::from(["/backup".to_string()]),
+            |dir| {
+                calls.lock().unwrap().push(dir.clone());
+                let root_entries = vec![sub_a.clone()];
+                async move {
+                    if dir == "/backup" {
+                        Ok(Some(root_entries))
+                    } else {
+                        Ok(Some(vec![]))
+                    }
+                }
+            },
+            &|| true,
+        ))
+        .unwrap();
+        assert_eq!(
+            *calls.lock().unwrap(),
+            vec!["/backup".to_string(), "/backup/a".to_string()]
+        );
+        assert!(matches!(listings.get("/backup/x"), Some(Ok(None))));
+        assert!(matches!(listings.get("/backup/x/y"), Some(Ok(None))));
+    }
+
+    /// 列举失败的祖先不能用来推断缺失（保守：照常列举后代）
+    #[test]
+    fn test_list_netdisk_parent_dirs_error_ancestor_does_not_infer() {
+        let calls = std::sync::Mutex::new(Vec::<String>::new());
+        let parents = BTreeSet::from(["/backup/a".to_string(), "/backup/b".to_string()]);
+        let listings = futures::executor::block_on(list_netdisk_parent_dirs(
+            parents,
+            BTreeSet::from(["/backup".to_string()]),
+            |dir| {
+                calls.lock().unwrap().push(dir.clone());
+                async move {
+                    if dir == "/backup" {
+                        Err("HTTP 429".to_string())
+                    } else {
+                        Ok(Some(vec![]))
+                    }
+                }
+            },
+            &|| true,
+        ))
+        .unwrap();
+        assert_eq!(calls.lock().unwrap().len(), 3);
+        assert!(matches!(listings.get("/backup/a"), Some(Ok(Some(_)))));
+    }
+
+    /// 用户取消扫描后不再发出列举请求
+    #[test]
+    fn test_list_netdisk_parent_dirs_stops_when_cancelled() {
+        let calls = std::sync::Mutex::new(0usize);
+        let scanning = std::sync::atomic::AtomicBool::new(true);
+        let parents = BTreeSet::from(["/backup/a".to_string(), "/backup/b".to_string()]);
+        let res = futures::executor::block_on(list_netdisk_parent_dirs(
+            parents,
+            BTreeSet::new(),
+            |_dir| {
+                *calls.lock().unwrap() += 1;
+                // 第一次列举期间用户点了取消
+                scanning.store(false, Ordering::SeqCst);
+                async { Ok(Some(vec![])) }
+            },
+            &|| scanning.load(Ordering::SeqCst),
+        ));
+        assert!(matches!(res, Err(ShareSyncError::ScanCancelled(_))));
+        assert_eq!(*calls.lock().unwrap(), 1);
+    }
+
+    #[test]
+    fn test_target_verify_due_rules() {
+        let rec = TargetVerifyRecord {
+            fingerprint: "fp".into(),
+            verified_at: 1_000,
+        };
+        let day = DEFAULT_TARGET_VERIFY_INTERVAL_SECS;
+        // 从未校验（含重启后）
+        assert!(target_verify_due(None, "fp", 1_000, day, false));
+        // 近期已校验、目标未变 → 跳过
+        assert!(!target_verify_due(Some(&rec), "fp", 1_000 + 60, day, false));
+        // 目标变化
+        assert!(target_verify_due(Some(&rec), "fp2", 1_000 + 60, day, false));
+        // 超过间隔
+        assert!(target_verify_due(Some(&rec), "fp", 1_000 + day, day, false));
+        // 时钟回拨
+        assert!(target_verify_due(Some(&rec), "fp", 999, day, false));
+        // 手动触发 / 间隔为 0
+        assert!(target_verify_due(Some(&rec), "fp", 1_000 + 60, day, true));
+        assert!(target_verify_due(Some(&rec), "fp", 1_000 + 60, 0, false));
+    }
+
+    #[test]
+    fn test_netdisk_target_fingerprint_tracks_path_account_and_strategy() {
+        let sub = netdisk_sub("/backup");
+        let base = netdisk_target_fingerprint(1, &sub).unwrap();
+        assert_eq!(
+            netdisk_target_fingerprint(1, &netdisk_sub("/backup/")).unwrap(),
+            base
+        );
+        assert_ne!(netdisk_target_fingerprint(2, &sub).unwrap(), base);
+        assert_ne!(
+            netdisk_target_fingerprint(1, &netdisk_sub("/other")).unwrap(),
+            base
+        );
+        let mut skip = sub.clone();
+        skip.conflict_strategy = ConflictStrategy::Skip;
+        assert_ne!(netdisk_target_fingerprint(1, &skip).unwrap(), base);
+        let mut local_only = sub.clone();
+        local_only.targets.clear();
+        assert!(netdisk_target_fingerprint(1, &local_only).is_none());
+    }
+
     #[test]
     fn test_netdisk_only_target_does_not_use_local_filesystem_diff() {
         let sub = ShareSubscription::new(
@@ -4822,6 +6602,7 @@ mod tests {
                 remote_path: "/backup".into(),
                 save_fs_id: 0,
                 conflict_strategy: None,
+                account_uid: None,
             })],
         );
         let item =
@@ -4834,6 +6615,178 @@ mod tests {
 
         assert!(diff.modified.is_empty());
         assert_eq!(diff.unchanged_count, 1);
+    }
+
+    fn netdisk_sub(remote: &str) -> ShareSubscription {
+        ShareSubscription::new(
+            "netdisk".into(),
+            "https://pan.baidu.com/s/1y7CluAbCdEfGh".into(),
+            vec![SyncTarget::Netdisk(NetdiskTarget {
+                remote_path: remote.into(),
+                save_fs_id: 0,
+                conflict_strategy: None,
+                account_uid: None,
+            })],
+        )
+    }
+
+    fn listed_file(path: &str, size: u64) -> NetdiskListedFile {
+        NetdiskListedFile {
+            path: path.into(),
+            name: path.rsplit('/').next().unwrap_or(path).into(),
+            is_dir: false,
+            size,
+        }
+    }
+
+    #[test]
+    fn test_netdisk_missing_file_is_promoted_to_modified_diff() {
+        let sub = netdisk_sub("/backup");
+        let items = vec![
+            ShareSnapshotItem::new("/a.csv", "a.csv", 1, 3, false),
+            ShareSnapshotItem::new("/b.csv", "b.csv", 2, 4, false),
+        ];
+        let prev = ShareSnapshot::with_items(&sub.id, items.clone());
+        let curr = ShareSnapshot::with_items(&sub.id, items);
+        let mut diff = diff_snapshots(Some(&prev), &curr);
+        let mut listings = BTreeMap::new();
+        listings.insert(
+            "/backup".into(),
+            Ok(Some(vec![listed_file("/backup/a.csv", 3)])),
+        );
+
+        let repaired =
+            augment_diff_with_netdisk_listings(&sub, Some(&prev), &curr, &mut diff, &listings)
+                .repair_paths()
+                .len();
+
+        assert_eq!(repaired, 1);
+        assert_eq!(diff.modified.len(), 1);
+        assert_eq!(diff.modified[0].new.path, "/b.csv");
+        assert_eq!(diff.unchanged_count, 1);
+    }
+
+    #[test]
+    fn test_netdisk_present_file_stays_unchanged() {
+        let sub = netdisk_sub("/backup");
+        let item = ShareSnapshotItem::new("/a.csv", "a.csv", 1, 4, false);
+        let prev = ShareSnapshot::with_items(&sub.id, vec![item.clone()]);
+        let curr = ShareSnapshot::with_items(&sub.id, vec![item]);
+        let mut diff = diff_snapshots(Some(&prev), &curr);
+        let mut listings = BTreeMap::new();
+        listings.insert(
+            "/backup".into(),
+            Ok(Some(vec![listed_file("/backup/a.csv", 4)])),
+        );
+
+        let repaired =
+            augment_diff_with_netdisk_listings(&sub, Some(&prev), &curr, &mut diff, &listings)
+                .repair_paths()
+                .len();
+
+        assert_eq!(repaired, 0);
+        assert!(diff.modified.is_empty());
+        assert_eq!(diff.unchanged_count, 1);
+    }
+
+    #[test]
+    fn test_netdisk_size_mismatch_is_promoted() {
+        let sub = netdisk_sub("/backup");
+        let item = ShareSnapshotItem::new("/nested/a.csv", "a.csv", 1, 4, false);
+        let prev = ShareSnapshot::with_items(&sub.id, vec![item.clone()]);
+        let curr = ShareSnapshot::with_items(&sub.id, vec![item]);
+        let mut diff = diff_snapshots(Some(&prev), &curr);
+        let mut listings = BTreeMap::new();
+        listings.insert(
+            "/backup/nested".into(),
+            Ok(Some(vec![listed_file("/backup/nested/a.csv", 3)])),
+        );
+
+        let repaired =
+            augment_diff_with_netdisk_listings(&sub, Some(&prev), &curr, &mut diff, &listings)
+                .repair_paths()
+                .len();
+
+        assert_eq!(repaired, 1);
+        assert_eq!(diff.modified[0].new.path, "/nested/a.csv");
+        assert_eq!(diff.unchanged_count, 0);
+    }
+
+    #[test]
+    fn test_netdisk_missing_directory_promotes_all_like_new_target() {
+        let sub = netdisk_sub("/new-target");
+        let items = vec![
+            ShareSnapshotItem::new("/a.csv", "a.csv", 1, 3, false),
+            ShareSnapshotItem::new("/dir/b.csv", "b.csv", 2, 4, false),
+        ];
+        let prev = ShareSnapshot::with_items(&sub.id, items.clone());
+        let curr = ShareSnapshot::with_items(&sub.id, items);
+        let mut diff = diff_snapshots(Some(&prev), &curr);
+        let mut listings = BTreeMap::new();
+        listings.insert("/new-target".into(), Ok(None));
+        listings.insert("/new-target/dir".into(), Ok(None));
+
+        let repaired =
+            augment_diff_with_netdisk_listings(&sub, Some(&prev), &curr, &mut diff, &listings)
+                .repair_paths()
+                .len();
+
+        assert_eq!(repaired, 2);
+        assert_eq!(diff.unchanged_count, 0);
+        let paths: Vec<&str> = diff.modified.iter().map(|m| m.new.path.as_str()).collect();
+        assert_eq!(paths, vec!["/a.csv", "/dir/b.csv"]);
+    }
+
+    #[test]
+    fn test_netdisk_list_error_does_not_mass_retransfer() {
+        let sub = netdisk_sub("/backup");
+        let items = vec![
+            ShareSnapshotItem::new("/a.csv", "a.csv", 1, 3, false),
+            ShareSnapshotItem::new("/b.csv", "b.csv", 2, 4, false),
+        ];
+        let prev = ShareSnapshot::with_items(&sub.id, items.clone());
+        let curr = ShareSnapshot::with_items(&sub.id, items);
+        let mut diff = diff_snapshots(Some(&prev), &curr);
+        let mut listings = BTreeMap::new();
+        listings.insert("/backup".into(), Err("HTTP 429".into()));
+
+        let repaired =
+            augment_diff_with_netdisk_listings(&sub, Some(&prev), &curr, &mut diff, &listings)
+                .repair_paths()
+                .len();
+
+        assert_eq!(repaired, 0);
+        assert!(diff.modified.is_empty());
+        assert_eq!(diff.unchanged_count, 2);
+    }
+
+    #[test]
+    fn test_overlay_leg_repair_counts_uses_max_modified() {
+        let mut summary = DiffSummary {
+            added: 0,
+            modified: 0,
+            removed: 0,
+            unchanged: 10,
+            total: 10,
+            failed: 0,
+            skipped: 0,
+            overwritten: 0,
+        };
+        overlay_leg_repair_counts(
+            &mut summary,
+            &DiffSummary {
+                added: 0,
+                modified: 3,
+                unchanged: 7,
+                total: 10,
+                ..DiffSummary::default()
+            },
+        );
+        assert_eq!(summary.modified, 3);
+        assert_eq!(summary.unchanged, 7);
+        assert_eq!(summary.total, 10);
+        overlay_leg_repair_counts(&mut summary, &DiffSummary::default());
+        assert_eq!(summary.unchanged, 7, "空 summary 不得压掉未变化计数");
     }
 
     #[tokio::test]
@@ -4912,6 +6865,135 @@ mod tests {
         let r = m.trigger_one(&s.id).await;
         m.running.remove(&s.id);
         assert!(matches!(r, Err(ShareSyncError::AlreadyRunning(_))));
+    }
+
+    /// 同一故障跨轮次只通知一次：指纹相同不再推；配额类跳过不算恢复；干净成功才清除
+    #[tokio::test]
+    async fn test_failure_notification_fingerprint_dedups_until_clean_success() {
+        let dir = tempdir().unwrap();
+        let m = ShareSyncManager::new(ManagerConfig {
+            config_path: dir.path().join("subs.json"),
+            db_path: dir.path().join("s.db"),
+            resolver: Arc::new(StaticAccountResolver::none()),
+            publisher: Some(Arc::new(NoopShareSyncEventPublisher)),
+        })
+        .await
+        .unwrap();
+        let mut s = sub("a");
+        s.owner_uid = 1;
+        let s = m.create_subscription(s).unwrap();
+
+        let fp = "partial:账号(uid=2)未登录".to_string();
+        assert!(m.claim_failure_notification(&s.id, fp.clone()));
+        assert!(
+            !m.claim_failure_notification(&s.id, fp.clone()),
+            "同一故障不再推"
+        );
+        assert!(
+            m.claim_failure_notification(&s.id, "failed:网络错误".into()),
+            "原因变化要推"
+        );
+        assert!(m.claim_failure_notification(&s.id, fp.clone()));
+
+        let summary = DiffSummary {
+            added: 3,
+            ..DiffSummary::default()
+        };
+        // 配额满：run 状态是 Completed 但文件没落地，不算恢复
+        m.notify_run_finished(
+            &s.id,
+            "run-1",
+            RunStatus::Completed,
+            &summary,
+            Some("网盘空间不足,部分子项已跳过"),
+            true,
+        );
+        assert!(!m.claim_failure_notification(&s.id, fp.clone()));
+        // 部分失败也不算恢复
+        m.notify_run_finished(
+            &s.id,
+            "run-2",
+            RunStatus::CompletedWithErrors,
+            &summary,
+            None,
+            false,
+        );
+        assert!(!m.claim_failure_notification(&s.id, fp.clone()));
+        // 干净成功：清除，下次再出同样的故障重新提醒
+        m.notify_run_finished(&s.id, "run-3", RunStatus::Completed, &summary, None, false);
+        assert!(m.claim_failure_notification(&s.id, fp.clone()));
+
+        // 删除订阅一并清掉
+        m.delete_subscription(&s.id).await.unwrap();
+        assert!(m.failure_notified.get(&s.id).is_none());
+    }
+
+    #[test]
+    fn test_format_notification_file_lines() {
+        let v = |xs: &[&str]| xs.iter().map(|x| x.to_string()).collect::<Vec<_>>();
+        assert!(format_notification_file_lines(&[], &[], 0).is_empty());
+        assert_eq!(
+            format_notification_file_lines(&v(&["/剧集/S01/1.mp4", "/2.mp4"]), &v(&["/坏.mkv"]), 3),
+            v(&["· 1.mp4", "· 2.mp4", "· 坏.mkv（失败）"])
+        );
+        assert_eq!(
+            format_notification_file_lines(&v(&["/a/", "/b"]), &[], 12),
+            v(&["· a", "· b", "等 12 个文件"])
+        );
+    }
+
+    /// 离线构造某账号的转存管理器（共享同一个全局 FolderDownloadManager）
+    async fn offline_tm_for(
+        uid: u64,
+        fdm: &Arc<crate::downloader::FolderDownloadManager>,
+    ) -> Arc<TransferManager> {
+        let user =
+            crate::auth::UserAuth::new(uid, format!("user_{}", uid), format!("bduss_{}", uid));
+        let client = NetdiskClient::new(user).expect("create test client");
+        let mut tm = TransferManager::new(
+            Arc::new(std::sync::RwLock::new(client)),
+            crate::config::TransferConfig::default(),
+            Arc::new(tokio::sync::RwLock::new(crate::config::AppConfig::default())),
+        );
+        tm.set_owner_uid(crate::auth::Uid::new(uid));
+        tm.set_folder_download_manager(Arc::clone(fdm)).await;
+        Arc::new(tm)
+    }
+
+    /// 跨账号订阅：FolderDownloadManager 是全局单例，按账号收集子任务时每个账号
+    /// 只能看到自己的文件夹（不重复、不出现拿错 DownloadManager 的假记录）
+    #[tokio::test]
+    async fn test_collect_subtasks_only_sees_own_account_folders() {
+        use crate::downloader::{FolderDownload, FolderDownloadManager, FolderStatus};
+        let dir = tempdir().unwrap();
+        let fdm = Arc::new(FolderDownloadManager::new(dir.path().to_path_buf()));
+        let cfg = share_sync_backup_config_id("sub-x");
+        let mut f2 = FolderDownload::new("/share/dir".into(), dir.path().join("dir"));
+        f2.owner_uid = crate::auth::Uid::new(2);
+        f2.backup_config_id = Some(cfg.clone());
+        f2.status = FolderStatus::Downloading;
+        let f2_row = format!("folder:{}", f2.id);
+        fdm.insert_folder_for_test(f2).await;
+
+        let tm1 = offline_tm_for(1, &fdm).await;
+        let tm2 = offline_tm_for(2, &fdm).await;
+
+        let rows1 = collect_share_sync_subtasks_with_children(&tm1, "sub-x", 1).await;
+        assert!(
+            rows1.is_empty(),
+            "账号 1 不应看到账号 2 的文件夹: {:?}",
+            rows1
+        );
+        let rows2 = collect_share_sync_subtasks_with_children(&tm2, "sub-x", 2).await;
+        assert_eq!(
+            rows2.iter().map(|r| r.task_id.clone()).collect::<Vec<_>>(),
+            vec![f2_row]
+        );
+        // 残留探测同口径：账号 1 没有残留，不会被账号 2 的未完成文件夹误触发清理
+        assert!(collect_share_sync_subtasks(&tm1, "sub-x", 1)
+            .await
+            .is_empty());
+        assert!(!is_waiting_for_download_slot(&tm1, "sub-x").await);
     }
 
     /// 已登录（离线构造的客户端 / 转存管理器，不发网络请求）的解析器
@@ -5095,5 +7177,281 @@ mod tests {
         t.note_started_at(100);
         t.note_started_at(300);
         assert_eq!(t.earliest_started_at, Some(100));
+    }
+
+    // ==================== 扫描取消 ====================
+
+    async fn manager_for_cancel_tests(dir: &std::path::Path) -> Arc<ShareSyncManager> {
+        ShareSyncManager::new(ManagerConfig {
+            config_path: dir.join("subs.json"),
+            db_path: dir.join("s.db"),
+            resolver: Arc::new(StaticAccountResolver::none()),
+            publisher: Some(Arc::new(NoopShareSyncEventPublisher)),
+        })
+        .await
+        .unwrap()
+    }
+
+    /// 没有扫描在跑时取消 → 确定性冲突（前端据此提示「无法取消」）。
+    #[tokio::test]
+    async fn test_cancel_scan_without_active_scan_conflicts() {
+        let dir = tempdir().unwrap();
+        let m = manager_for_cancel_tests(dir.path()).await;
+        let s = m.create_subscription(sub("a")).unwrap();
+        let err = m.cancel_scan(&s.id, "run-x").unwrap_err();
+        assert!(
+            matches!(err, ShareSyncError::ScanNotCancellable(_)),
+            "无扫描时必须返回冲突，实际: {:?}",
+            err
+        );
+    }
+
+    /// 取消只作用于**当前这一轮**：令牌被触发，重复取消变成冲突。
+    #[tokio::test]
+    async fn test_cancel_scan_cancels_current_run_only() {
+        let dir = tempdir().unwrap();
+        let m = manager_for_cancel_tests(dir.path()).await;
+        let s = m.create_subscription(sub("a")).unwrap();
+        let handle = ScanHandle::new("run-1".to_string());
+        let token = handle.token.clone();
+        m.scan_handles.insert(s.id.clone(), handle);
+
+        let out = m.cancel_scan(&s.id, "run-1").unwrap();
+        assert_eq!(out.run_id, "run-1");
+        assert!(token.is_cancelled(), "取消必须触发本轮的令牌");
+        // 重复取消：已被取消，不再是「扫描中」→ 冲突（不会二次触发）
+        assert!(matches!(
+            m.cancel_scan(&s.id, "run-1"),
+            Err(ShareSyncError::ScanNotCancellable(_))
+        ));
+    }
+
+    /// 迟到的旧取消请求不得取消新一轮的扫描：run 身份必须先比对、再做阶段 CAS。
+    #[tokio::test]
+    async fn test_cancel_scan_rejects_mismatched_run_id() {
+        let dir = tempdir().unwrap();
+        let m = manager_for_cancel_tests(dir.path()).await;
+        let s = m.create_subscription(sub("a")).unwrap();
+        let handle = ScanHandle::new("run-new".to_string());
+        let token = handle.token.clone();
+        m.scan_handles.insert(s.id.clone(), handle);
+
+        // 上一轮的取消请求迟到（run-old ≠ 当前登记的 run-new）→ 确定性冲突
+        let err = m.cancel_scan(&s.id, "run-old").unwrap_err();
+        assert!(
+            matches!(err, ShareSyncError::ScanNotCancellable(_)),
+            "轮次不匹配必须是冲突，实际: {:?}",
+            err
+        );
+        assert!(!token.is_cancelled(), "轮次不匹配时不得触发新一轮的令牌");
+
+        // 缺失身份（空串）同样不取消任何一轮
+        assert!(matches!(
+            m.cancel_scan(&s.id, ""),
+            Err(ShareSyncError::ScanNotCancellable(_))
+        ));
+        assert!(!token.is_cancelled());
+
+        // 身份一致才接受
+        let out = m.cancel_scan(&s.id, "run-new").unwrap();
+        assert_eq!(out.run_id, "run-new");
+        assert!(token.is_cancelled());
+    }
+
+    /// 进入执行阶段后不再接受取消（否则会取消掉已经开始的转存/下载）。
+    #[tokio::test]
+    async fn test_cancel_scan_rejected_after_executing_started() {
+        let dir = tempdir().unwrap();
+        let m = manager_for_cancel_tests(dir.path()).await;
+        let s = m.create_subscription(sub("a")).unwrap();
+        let handle = ScanHandle::new("run-2".to_string());
+        assert!(handle.try_enter_executing(), "应能从扫描中推进到执行中");
+        m.scan_handles.insert(s.id.clone(), handle);
+
+        let err = m.cancel_scan(&s.id, "run-2").unwrap_err();
+        assert!(
+            matches!(err, ShareSyncError::ScanNotCancellable(_)),
+            "执行阶段必须拒绝取消，实际: {:?}",
+            err
+        );
+    }
+
+    /// 旧一轮收尾时不得删掉新一轮登记的令牌（否则新一轮再也取消不了）。
+    #[test]
+    fn test_stale_scan_handle_guard_keeps_newer_run_token() {
+        let handles: DashMap<String, ScanHandle> = DashMap::new();
+        let newer = ScanHandle::new("run-new".to_string());
+        let newer_token = newer.token.clone();
+        handles.insert("sub-1".to_string(), newer);
+
+        // 旧一轮的守卫收尾：run_id 不匹配 → 不得移除
+        {
+            let _guard = ScanHandleGuard {
+                handles: &handles,
+                sub_id: "sub-1".to_string(),
+                run_id: "run-old".to_string(),
+            };
+        }
+        assert!(
+            handles.contains_key("sub-1"),
+            "旧轮的守卫不得删掉新一轮的句柄"
+        );
+        assert!(!newer_token.is_cancelled(), "新一轮的令牌不得被触发");
+
+        // 本轮的守卫收尾：run_id 匹配 → 移除
+        {
+            let _guard = ScanHandleGuard {
+                handles: &handles,
+                sub_id: "sub-1".to_string(),
+                run_id: "run-new".to_string(),
+            };
+        }
+        assert!(!handles.contains_key("sub-1"), "本轮的句柄应被移除");
+    }
+
+    /// 被取消的 run 落库为 `cancelled`（不是 `failed`），不计入链接失效，
+    /// 也不会被启动期「中断 run 接管」误收编。
+    #[tokio::test]
+    async fn test_cancelled_run_is_not_failed_and_not_resumable() {
+        let dir = tempdir().unwrap();
+        let m = manager_for_cancel_tests(dir.path()).await;
+        let s = m.create_subscription(sub("a")).unwrap();
+        m.persistence.start_run("run-c", &s.id, 100).unwrap();
+
+        m.finish_cancelled_run("run-c", &s.id, 1);
+
+        let rec = m.persistence.get_run("run-c").unwrap().unwrap();
+        assert_eq!(rec.status, "cancelled", "取消必须记为 cancelled");
+        assert!(rec.error.is_none(), "取消不是失败，不该带错误信息");
+        assert!(rec.phase.is_none(), "终态 run 的阶段应清空");
+        // 取消的 run 不会被启动续跑当成「待接管的中断 run」
+        let interrupted = m.persistence.list_interrupted_runs(3).unwrap();
+        assert!(
+            interrupted.iter().all(|r| r.run_id != "run-c"),
+            "取消的 run 不该进入续跑候选"
+        );
+        // 订阅本身不受影响：仍启用、可再次触发
+        assert!(m.get_subscription(&s.id).unwrap().enabled);
+    }
+
+    fn leg_outcome(
+        status: RunStatus,
+        failed: usize,
+        skipped: usize,
+        error: Option<&str>,
+    ) -> ApplyOutcome {
+        ApplyOutcome {
+            run_id: "run-x".into(),
+            status,
+            diff_summary: DiffSummary {
+                failed,
+                skipped,
+                ..DiffSummary::default()
+            },
+            error: error.map(String::from),
+            resource_skipped: false,
+        }
+    }
+
+    fn two_file_diff() -> ShareDiff {
+        ShareDiff {
+            added: vec![
+                ShareSnapshotItem::new("/a.txt", "a.txt", 1, 10, false),
+                ShareSnapshotItem::new("/d", "d", 2, 0, true),
+                ShareSnapshotItem::new("/d/b.txt", "b.txt", 3, 10, false),
+            ],
+            removed: Vec::new(),
+            modified: Vec::new(),
+            unchanged_count: 5,
+        }
+    }
+
+    #[test]
+    fn test_merge_account_legs_all_ok_counts_diff_once() {
+        let diff = two_file_diff();
+        let merged = merge_account_leg_outcomes(
+            "run-1",
+            &diff,
+            vec![
+                (100, Ok(leg_outcome(RunStatus::Completed, 0, 1, None))),
+                (200, Ok(leg_outcome(RunStatus::Completed, 0, 2, None))),
+            ],
+        );
+        assert_eq!(merged.run_id, "run-1");
+        assert_eq!(merged.status, RunStatus::Completed);
+        assert_eq!(merged.diff_summary.added, 2, "目录不计、各腿只算一次");
+        assert_eq!(merged.diff_summary.unchanged, 5);
+        assert_eq!(merged.diff_summary.total, 7);
+        assert_eq!(merged.diff_summary.skipped, 3);
+        assert!(merged.error.is_none());
+    }
+
+    #[test]
+    fn test_merge_account_legs_failed_leg_marks_partial_failure() {
+        let diff = two_file_diff();
+        let merged = merge_account_leg_outcomes(
+            "run-1",
+            &diff,
+            vec![
+                (100, Ok(leg_outcome(RunStatus::Completed, 0, 0, None))),
+                (200, Err("账号(uid=200)未登录，跳过该账号的同步目标".into())),
+            ],
+        );
+        assert_eq!(merged.status, RunStatus::CompletedWithErrors);
+        assert_eq!(
+            merged.diff_summary.failed, 2,
+            "整腿失败按待执行文件数计失败"
+        );
+        assert!(merged.error.unwrap().contains("uid=200"));
+    }
+
+    #[test]
+    fn test_merge_account_legs_propagates_partial_errors_and_resource_skip() {
+        let diff = two_file_diff();
+        let mut quota = leg_outcome(
+            RunStatus::Completed,
+            0,
+            2,
+            Some("网盘空间不足,部分子项已跳过"),
+        );
+        quota.resource_skipped = true;
+        let merged = merge_account_leg_outcomes(
+            "run-1",
+            &diff,
+            vec![
+                (100, Ok(quota)),
+                (
+                    200,
+                    Ok(leg_outcome(RunStatus::CompletedWithErrors, 1, 0, None)),
+                ),
+            ],
+        );
+        assert_eq!(merged.status, RunStatus::CompletedWithErrors);
+        assert!(merged.resource_skipped, "任一腿资源类跳过都不能推进基线");
+        assert_eq!(merged.diff_summary.failed, 1);
+        assert!(merged.error.unwrap().starts_with("账号 100："));
+    }
+
+    #[test]
+    fn test_merge_account_legs_all_failed_is_failed() {
+        let diff = two_file_diff();
+        let merged = merge_account_leg_outcomes(
+            "run-1",
+            &diff,
+            vec![
+                (
+                    100,
+                    Ok(leg_outcome(RunStatus::Failed, 0, 0, Some("启动失败"))),
+                ),
+                (200, Err("账号(uid=200)未登录，跳过该账号的同步目标".into())),
+            ],
+        );
+        assert_eq!(merged.status, RunStatus::Failed);
+        let err = merged.error.unwrap();
+        assert!(
+            err.contains("账号 100：启动失败") && err.contains("uid=200"),
+            "{}",
+            err
+        );
     }
 }

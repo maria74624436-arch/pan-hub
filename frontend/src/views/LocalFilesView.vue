@@ -41,16 +41,6 @@
 
       <!-- 移动端工具栏 -->
       <div v-else class="toolbar-buttons-mobile">
-        <el-button
-            v-if="selectedFiles.length > 0"
-            type="danger"
-            plain
-            circle
-            :loading="batchDeleting"
-            @click="handleBatchDelete"
-        >
-          <el-icon><Delete /></el-icon>
-        </el-button>
         <el-button circle @click="refreshFileList">
           <el-icon><Refresh /></el-icon>
         </el-button>
@@ -58,7 +48,12 @@
     </div>
 
     <!-- 文件列表 -->
-    <div class="file-list" ref="fileListRef" @scroll="handleScroll">
+    <div
+        class="file-list"
+        :class="{ 'has-mobile-batch-bar': isMobile && selectedFiles.length > 0 }"
+        ref="fileListRef"
+        @scroll="handleScroll"
+    >
       <!-- PC端表格视图 -->
       <el-table
           v-if="!isMobile"
@@ -108,9 +103,18 @@
             v-for="item in fileList"
             :key="item.id"
             class="mobile-file-card"
-            :class="{ 'is-folder': item.entryType === 'directory' }"
+            :class="{
+              'is-folder': item.entryType === 'directory',
+              'is-selected': isFileSelected(item),
+            }"
             @click="handleRowClick(item)"
         >
+          <el-checkbox
+              class="file-card-checkbox"
+              :model-value="isFileSelected(item)"
+              @click.stop
+              @change="() => toggleMobileSelect(item)"
+          />
           <div class="file-card-main">
             <span
                 class="file-icon-badge file-card-badge"
@@ -146,6 +150,27 @@
       <!-- 空状态 -->
       <el-empty v-if="!loading && fileList.length === 0" description="当前目录为空"/>
     </div>
+    </div>
+
+    <!-- 移动端批量操作栏：吸底于底部导航上方 -->
+    <div
+        v-if="isMobile && selectedFiles.length > 0"
+        class="mobile-batch-bar"
+    >
+      <div class="mobile-batch-bar__meta">
+        <span class="mobile-batch-bar__count">已选 {{ selectedFiles.length }} 项</span>
+        <el-button class="mobile-batch-bar__select-all" text type="primary" size="small" @click="selectAllLoaded">全选</el-button>
+        <el-button class="mobile-batch-bar__clear" text size="small" @click="clearMobileSelection">取消</el-button>
+      </div>
+      <div class="mobile-batch-bar__actions">
+        <el-button
+            class="mobile-batch-bar__delete"
+            size="small"
+            type="danger"
+            :loading="batchDeleting"
+            @click="handleBatchDelete"
+        >删除</el-button>
+      </div>
     </div>
   </div>
 </template>
@@ -214,6 +239,8 @@ async function loadFiles(path: string, append: boolean = false) {
       if (!rootPath.value) {
         rootPath.value = data.currentPath
       }
+      // 与桌面端 el-table 换数据后清空勾选一致（含切目录 / 刷新 / 排序）
+      selectedFiles.value = []
     }
 
     hasMore.value = data.hasMore
@@ -273,6 +300,27 @@ function getRowClassName({ row }: { row: FileEntry }) {
 
 function handleSelectionChange(selection: FileEntry[]) {
   selectedFiles.value = selection
+}
+
+function isFileSelected(item: FileEntry): boolean {
+  return selectedFiles.value.some((f) => f.id === item.id)
+}
+
+function toggleMobileSelect(item: FileEntry) {
+  const index = selectedFiles.value.findIndex((f) => f.id === item.id)
+  if (index === -1) {
+    selectedFiles.value = [...selectedFiles.value, item]
+  } else {
+    selectedFiles.value = selectedFiles.value.filter((_, i) => i !== index)
+  }
+}
+
+function selectAllLoaded() {
+  selectedFiles.value = [...fileList.value]
+}
+
+function clearMobileSelection() {
+  selectedFiles.value = []
 }
 
 async function handleBatchDelete() {
@@ -477,7 +525,6 @@ export { Folder, Document, Refresh, HomeFilled, Loading, Delete } from '@element
 
 .is-mobile {
   padding: 10px 12px;
-  height: calc(100vh - 56px - 58px);
 
   .files-surface {
     border-radius: 12px;
@@ -491,6 +538,52 @@ export { Folder, Document, Refresh, HomeFilled, Loading, Delete } from '@element
   .file-list {
     padding: 10px;
     background: var(--app-bg);
+
+    &.has-mobile-batch-bar {
+      padding-bottom: 128px;
+    }
+  }
+}
+
+.mobile-batch-bar {
+  position: fixed;
+  left: 0;
+  right: 0;
+  bottom: calc(58px + env(safe-area-inset-bottom, 0px));
+  z-index: 1001;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 10px 12px;
+  background: var(--app-surface);
+  border-top: 1px solid var(--app-border);
+  box-shadow: 0 -6px 18px rgba(15, 23, 42, 0.08);
+  box-sizing: border-box;
+
+  &__meta {
+    display: flex;
+    align-items: center;
+    min-width: 0;
+    gap: 4px;
+  }
+
+  &__count {
+    font-size: 13px;
+    font-weight: 600;
+    color: var(--app-text);
+    margin-right: 4px;
+    flex-shrink: 0;
+  }
+
+  &__actions {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 6px;
+
+    :deep(.el-button) {
+      margin: 0;
+    }
   }
 }
 
@@ -515,6 +608,21 @@ export { Folder, Document, Refresh, HomeFilled, Loading, Delete } from '@element
   &:active {
     background: var(--app-surface-muted);
     transform: scale(0.99);
+  }
+
+  &.is-selected {
+    background: var(--app-primary-soft);
+    border-color: var(--app-primary);
+
+    &.is-folder {
+      background: var(--app-primary-soft);
+    }
+  }
+
+  .file-card-checkbox {
+    flex-shrink: 0;
+    margin-right: 8px;
+    height: 22px;
   }
 
   .file-card-main {

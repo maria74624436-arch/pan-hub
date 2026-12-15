@@ -1,9 +1,9 @@
-use crate::encryption::service::EncryptionService;
 use crate::autobackup::events::{BackupTransferNotification, TransferTaskType};
 use crate::downloader::{
     ChunkDownloadFailure, ChunkFailureAction, ChunkManager, DownloadEngine, DownloadTask,
     SpeedCalculator, UrlHealthManager,
 };
+use crate::encryption::service::EncryptionService;
 use crate::persistence::PersistenceManager;
 use crate::server::events::{DownloadEvent, ProgressThrottler, TaskEvent};
 use crate::server::websocket::WebSocketManager;
@@ -12,9 +12,10 @@ use reqwest::Client;
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
-use std::sync::{Arc, RwLock as StdRwLock};
+use std::sync::{Arc, Mutex as StdMutex, RwLock as StdRwLock};
 use tokio::sync::{broadcast, mpsc, Mutex, RwLock, Semaphore};
 use tokio_util::sync::CancellationToken;
+use tokio_util::task::{task_tracker::TaskTrackerToken, TaskTracker};
 use tracing::{debug, error, info, warn};
 
 /// 🔥 并发环境变化事件
@@ -291,7 +292,9 @@ pub struct TaskScheduleInfo {
 
     // 🔥 Manager 任务列表引用（用于任务完成时立即清理，避免内存泄漏）
     /// DownloadManager.tasks 的引用，任务完成后从中移除
-    pub manager_tasks: Option<Arc<RwLock<std::collections::HashMap<String, Arc<Mutex<crate::downloader::DownloadTask>>>>>>,
+    pub manager_tasks: Option<
+        Arc<RwLock<std::collections::HashMap<String, Arc<Mutex<crate::downloader::DownloadTask>>>>>,
+    >,
 
     // 🔥 链接级重试次数（单次调度内换链接重试的上限）
     /// 从配置 DownloadConfig.max_retries 读取
@@ -343,6 +346,8 @@ pub struct ChunkScheduler {
     /// 活跃任务列表（task_id -> TaskScheduleInfo）
     /// 线程安全：使用 RwLock 保护，读多写少场景
     active_tasks: Arc<RwLock<HashMap<String, TaskScheduleInfo>>>,
+    /// Independent of active_tasks: removed/requeued tasks can still have exiting workers.
+    worker_trackers: Arc<StdMutex<HashMap<String, TaskTracker>>>,
     /// 最大全局线程数（动态可调整）
     max_global_threads: Arc<AtomicUsize>,
     /// 当前活跃的分片线程数
@@ -408,7 +413,10 @@ impl ChunkScheduler {
             .map(|p| p.get())
             .unwrap_or(4); // 获取失败时默认 4 核
         let concurrency = (available_cpus / 2).max(2).min(8);
-        info!("解密并发数: {} (可用并行度: {})", concurrency, available_cpus);
+        info!(
+            "解密并发数: {} (可用并行度: {})",
+            concurrency, available_cpus
+        );
         concurrency
     }
 
@@ -425,11 +433,14 @@ impl ChunkScheduler {
     ) -> Self {
         info!(
             "创建全局分片调度器: 全局线程数={}, 最大并发任务数={}, owner_uid={}",
-            max_global_threads, max_concurrent_tasks, owner_uid.raw()
+            max_global_threads,
+            max_concurrent_tasks,
+            owner_uid.raw()
         );
 
         let scheduler = Self {
             active_tasks: Arc::new(RwLock::new(HashMap::new())),
+            worker_trackers: Arc::new(StdMutex::new(HashMap::new())),
             max_global_threads: Arc::new(AtomicUsize::new(max_global_threads)),
             active_chunk_count: Arc::new(AtomicUsize::new(0)),
             slot_pool: Arc::new(ChunkSlotPool::new(max_global_threads)),
@@ -512,7 +523,10 @@ impl ChunkScheduler {
     ///
     /// FolderDownloadManager 调用此方法设置 channel sender，
     /// 当文件夹子任务完成时会发送 group_id 到 channel
-    pub async fn set_task_completed_sender(&self, tx: mpsc::UnboundedSender<(String, String, u64, u64, bool)>) {
+    pub async fn set_task_completed_sender(
+        &self,
+        tx: mpsc::UnboundedSender<(String, String, u64, u64, bool)>,
+    ) {
         let mut sender = self.task_completed_tx.write().await;
         *sender = Some(tx);
         info!("任务完成通知 channel 已设置");
@@ -540,7 +554,10 @@ impl ChunkScheduler {
     ///
     /// AutoBackupManager 调用此方法设置 channel sender，
     /// 所有备份相关事件（进度、状态、完成、失败等）都通过此 channel 发送
-    pub async fn set_backup_notification_sender(&self, tx: mpsc::UnboundedSender<BackupTransferNotification>) {
+    pub async fn set_backup_notification_sender(
+        &self,
+        tx: mpsc::UnboundedSender<BackupTransferNotification>,
+    ) {
         let mut sender = self.backup_notification_tx.write().await;
         *sender = Some(tx);
         info!("备份下载任务统一通知 channel 已设置");
@@ -589,8 +606,9 @@ impl ChunkScheduler {
 
     /// 注册任务到调度器
     ///
-    /// 将任务添加到活跃任务列表，不再限制并发数（由任务槽控制）
-    pub async fn register_task(&self, mut task_info: TaskScheduleInfo) -> Result<()> {
+    /// 将任务添加到活跃任务列表，不再限制并发数（由任务槽控制）。
+    /// Returns false for a cancelled/deleting generation, not a successful admission.
+    pub async fn register_task(&self, mut task_info: TaskScheduleInfo) -> Result<bool> {
         let task_id = task_info.task_id.clone();
 
         // 🔥 在任何分片开始写入前建立累计字节基线。
@@ -617,18 +635,24 @@ impl ChunkScheduler {
         }
 
         // 添加到活跃任务列表（不再检查并发上限，由任务槽控制）
-        self.active_tasks
-            .write()
-            .await
-            .insert(task_id.clone(), task_info);
+        {
+            let mut tasks = self.active_tasks.write().await;
+            // Serialize admission with cancel_task: a preparation that finishes
+            // after deletion must not register a cancelled generation.
+            if task_info.cancellation_token.is_cancelled()
+                || task_info.task.lock().await.deletion_token.is_cancelled()
+            {
+                return Ok(false);
+            }
+            tasks.insert(task_id.clone(), task_info);
+        }
 
         let active_count = self.active_tasks.read().await.len();
         info!(
             "任务 {} 已注册到调度器 (当前活跃任务数: {})",
-            task_id,
-            active_count
+            task_id, active_count
         );
-        Ok(())
+        Ok(true)
     }
 
     /// 取消任务
@@ -636,6 +660,56 @@ impl ChunkScheduler {
         if let Some(task_info) = self.active_tasks.write().await.remove(task_id) {
             task_info.cancellation_token.cancel();
             info!("任务 {} 已从调度器移除并取消", task_id);
+        }
+    }
+
+    /// Admit a worker before spawning it. The registry lock serializes admission
+    /// with closing, including a scheduler that already cloned TaskScheduleInfo.
+    /// The returned guard must live until all file IO and callbacks have finished.
+    pub(super) fn track_worker(
+        &self,
+        task_id: &str,
+        token: &CancellationToken,
+    ) -> Option<TaskTrackerToken> {
+        Self::track_worker_in(&self.worker_trackers, task_id, token)
+    }
+
+    fn track_worker_in(
+        trackers: &StdMutex<HashMap<String, TaskTracker>>,
+        task_id: &str,
+        token: &CancellationToken,
+    ) -> Option<TaskTrackerToken> {
+        let mut trackers = trackers.lock().unwrap();
+        if token.is_cancelled() {
+            return None;
+        }
+        // Bound bookkeeping to running workers (plus closed groups being joined).
+        trackers.retain(|_, tracker| !tracker.is_empty() || tracker.is_closed());
+        let tracker = trackers.entry(task_id.to_string()).or_default();
+        if tracker.is_closed() {
+            return None;
+        }
+        Some(tracker.token())
+    }
+
+    /// Delete protocol: first cancel the manager's preparation token, then call
+    /// this barrier, and only then remove files. Never hold task/registry locks
+    /// while waiting, and do not abort workers with pending tokio::fs operations.
+    pub(super) async fn cancel_task_and_wait(&self, task_id: &str) {
+        self.cancel_task(task_id).await;
+        let tracker = {
+            let mut trackers = self.worker_trackers.lock().unwrap();
+            let tracker = trackers.entry(task_id.to_string()).or_default();
+            tracker.close();
+            tracker.clone()
+        };
+        tracker.wait().await;
+        let mut trackers = self.worker_trackers.lock().unwrap();
+        if trackers
+            .get(task_id)
+            .is_some_and(|current| TaskTracker::ptr_eq(current, &tracker))
+        {
+            trackers.remove(task_id);
         }
     }
 
@@ -666,6 +740,7 @@ impl ChunkScheduler {
     /// - 所有字段都是 Arc 包装，引用计数安全
     fn start_scheduling(&self) {
         let active_tasks = self.active_tasks.clone();
+        let worker_trackers = self.worker_trackers.clone();
         let max_global_threads = self.max_global_threads.clone();
         // 🔍 诊断用：活跃任务数理应 <= max_concurrent_tasks（任务槽上限）。
         // 若超出，说明有任务绕过了 task_slot_pool 直接进入活跃集合（见下方告警）。
@@ -712,8 +787,7 @@ impl ChunkScheduler {
                 {
                     let last_count = last_task_count.load(Ordering::SeqCst);
 
-                    if let Some(change) =
-                        classify_task_count_change(last_count, current_task_count)
+                    if let Some(change) = classify_task_count_change(last_count, current_task_count)
                     {
                         {
                             let tasks = active_tasks.read().await;
@@ -852,15 +926,12 @@ impl ChunkScheduler {
                         let now = std::time::Instant::now();
 
                         // 第一轮：跳过 completed / downloading / deferred / cooling_down
-                        let mut index = manager
-                            .chunks()
-                            .iter()
-                            .position(|chunk| {
-                                !chunk.completed
-                                    && !chunk.downloading
-                                    && !chunk.deferred
-                                    && chunk.cooldown_until.map(|t| now >= t).unwrap_or(true)
-                            });
+                        let mut index = manager.chunks().iter().position(|chunk| {
+                            !chunk.completed
+                                && !chunk.downloading
+                                && !chunk.deferred
+                                && chunk.cooldown_until.map(|t| now >= t).unwrap_or(true)
+                        });
 
                         // 若没有可调度且存在已推迟分片 → 解冻后重挑
                         if index.is_none() && manager.has_deferred() {
@@ -870,12 +941,9 @@ impl ChunkScheduler {
                                 task_id, deferred_count
                             );
                             manager.undefer_all();
-                            index = manager
-                                .chunks()
-                                .iter()
-                                .position(|chunk| {
-                                    !chunk.completed && !chunk.downloading && !chunk.deferred
-                                });
+                            index = manager.chunks().iter().position(|chunk| {
+                                !chunk.completed && !chunk.downloading && !chunk.deferred
+                            });
                         }
 
                         // 如果找到，立即标记为"正在下载"，防止其他线程重复调度
@@ -888,6 +956,22 @@ impl ChunkScheduler {
 
                     match next_chunk_index {
                         Some(chunk_index) => {
+                            let Some(worker_guard) = Self::track_worker_in(
+                                &worker_trackers,
+                                task_id,
+                                &task_info.cancellation_token,
+                            ) else {
+                                task_info
+                                    .chunk_manager
+                                    .lock()
+                                    .await
+                                    .unmark_downloading(chunk_index);
+                                consecutive_empty_rounds += 1;
+                                if consecutive_empty_rounds >= task_count {
+                                    break;
+                                }
+                                continue;
+                            };
                             // 原子增加活跃计数
                             active_chunk_count.fetch_add(1, Ordering::SeqCst);
                             task_info.active_chunk_count.fetch_add(1, Ordering::SeqCst);
@@ -904,6 +988,7 @@ impl ChunkScheduler {
                             );
 
                             Self::spawn_chunk_download(
+                                worker_guard,
                                 chunk_index,
                                 task_info.clone(),
                                 active_tasks.clone(),
@@ -966,11 +1051,8 @@ impl ChunkScheduler {
                                         let (chunks_total, chunks_done) = {
                                             let m = task_info.chunk_manager.lock().await;
                                             let total = m.chunks().len();
-                                            let done = m
-                                                .chunks()
-                                                .iter()
-                                                .filter(|c| c.completed)
-                                                .count();
+                                            let done =
+                                                m.chunks().iter().filter(|c| c.completed).count();
                                             (total, done)
                                         };
                                         warn!(
@@ -1010,6 +1092,19 @@ impl ChunkScheduler {
 
                             // 检查是否所有分片都完成且没有活跃下载
                             if task_info.active_chunk_count.load(Ordering::SeqCst) == 0 {
+                                // Finalization can rename/write the same output too. Admit
+                                // it before cancelling the normal completion token.
+                                let Some(finalize_guard) = Self::track_worker_in(
+                                    &worker_trackers,
+                                    task_id,
+                                    &task_info.cancellation_token,
+                                ) else {
+                                    consecutive_empty_rounds += 1;
+                                    if consecutive_empty_rounds >= task_count {
+                                        break;
+                                    }
+                                    continue;
+                                };
                                 // 🔥 防重复 spawn：收尾/解密协程对同一任务只允许 spawn 一次。
                                 //   闭合"所有分片完成 → spawn 收尾协程"窗口里任务被重排
                                 //   （auto_requeue/resume）后再次进入调度器、第二次 spawn 收尾
@@ -1029,10 +1124,7 @@ impl ChunkScheduler {
                                 active_tasks.write().await.remove(task_id);
 
                                 if !first_spawn {
-                                    warn!(
-                                        "任务 {} 收尾/解密协程已 spawn，跳过重复 spawn",
-                                        task_id
-                                    );
+                                    warn!("任务 {} 收尾/解密协程已 spawn，跳过重复 spawn", task_id);
                                     consecutive_empty_rounds += 1;
                                     if consecutive_empty_rounds >= task_count {
                                         break;
@@ -1053,9 +1145,16 @@ impl ChunkScheduler {
                                 let decrypt_semaphore_clone = decrypt_semaphore.clone();
 
                                 tokio::spawn(async move {
+                                    let _finalize_guard = finalize_guard;
                                     // 🔥 获取解密信号量（注入后的机器级单例）
                                     let sem_arc = decrypt_semaphore_clone.read().await.clone();
-                                    let _permit = sem_arc.acquire_owned().await.unwrap();
+                                    let deletion_token =
+                                        task_info_clone.task.lock().await.deletion_token.clone();
+                                    let _permit = tokio::select! {
+                                        biased;
+                                        _ = deletion_token.cancelled() => return,
+                                        permit = sem_arc.acquire_owned() => permit.unwrap(),
+                                    };
                                     debug!("任务 {} 获取解密信号量，开始解密流程", task_id_clone);
 
                                     // 🔥 R20: 快照本次解密协程的 epoch，用于在
@@ -1067,6 +1166,9 @@ impl ChunkScheduler {
                                     //   见 DownloadTask::decrypt_epoch 的字段文档。
                                     let my_epoch = {
                                         let t = task_info_clone.task.lock().await;
+                                        if t.deletion_token.is_cancelled() {
+                                            return;
+                                        }
                                         t.decrypt_epoch
                                     };
 
@@ -1076,7 +1178,13 @@ impl ChunkScheduler {
                                     )
                                     .await;
                                     let decrypt_result = match finalize_result {
-                                        Ok(()) => Self::try_decrypt_if_encrypted(&task_info_clone, my_epoch).await,
+                                        Ok(()) => {
+                                            Self::try_decrypt_if_encrypted(
+                                                &task_info_clone,
+                                                my_epoch,
+                                            )
+                                            .await
+                                        }
                                         Err(e) => Err(e),
                                     };
 
@@ -1089,7 +1197,8 @@ impl ChunkScheduler {
                                         &task_completed_tx_clone,
                                         &backup_notification_tx_clone,
                                         &waiting_queue_trigger_clone,
-                                    ).await;
+                                    )
+                                    .await;
 
                                     debug!("任务 {} 解密流程完成，释放解密信号量", task_id_clone);
                                     // _permit 在这里自动释放
@@ -1132,6 +1241,7 @@ impl ChunkScheduler {
     /// * `waiting_queue_trigger` - 等待队列触发器（失败时也要通知排队任务启动）
     #[allow(clippy::too_many_arguments)]
     fn spawn_chunk_download(
+        worker_guard: TaskTrackerToken,
         chunk_index: usize,
         task_info: TaskScheduleInfo,
         // 🔥 以下 4 个参数在重构后仅在"任务完成路径"被调用，单分片失败不再触发整任务失败
@@ -1139,8 +1249,12 @@ impl ChunkScheduler {
         _active_tasks: Arc<RwLock<HashMap<String, TaskScheduleInfo>>>,
         slot_pool: Arc<ChunkSlotPool>,
         global_active_count: Arc<AtomicUsize>,
-        _backup_notification_tx: Arc<RwLock<Option<mpsc::UnboundedSender<BackupTransferNotification>>>>,
-        _task_completed_tx: Arc<RwLock<Option<mpsc::UnboundedSender<(String, String, u64, u64, bool)>>>>,
+        _backup_notification_tx: Arc<
+            RwLock<Option<mpsc::UnboundedSender<BackupTransferNotification>>>,
+        >,
+        _task_completed_tx: Arc<
+            RwLock<Option<mpsc::UnboundedSender<(String, String, u64, u64, bool)>>>,
+        >,
         _waiting_queue_trigger: Arc<RwLock<Option<mpsc::UnboundedSender<()>>>>,
         // 🔥 多账号注入：必填 budget_scheduler 为 `Arc<BudgetScheduler>`（非 Option），
         // 结构性消除"未注入 → fallback 到本地 slot 绕过配额"的破口。
@@ -1148,6 +1262,7 @@ impl ChunkScheduler {
         owner_uid_holder: Arc<StdRwLock<crate::auth::Uid>>,
     ) {
         tokio::spawn(async move {
+            let _worker_guard = worker_guard;
             let task_id = task_info.task_id.clone();
 
             // 🔥 SAFETY: cross-account chunk
@@ -1210,20 +1325,23 @@ impl ChunkScheduler {
             //   3. 任务级 active 计数归零
             // 否则该分片会永远卡在 downloading=true、active_count 永不归零，任务永久卡死，
             // 同时绕过 BudgetScheduler 直接走本地 `slot_pool.acquire()` 是结构性破口。
-            let _budget_permit: crate::downloader::budget_scheduler::ChunkPermit = match budget_scheduler
-                .acquire_chunk_permit(
+            let _budget_permit: crate::downloader::budget_scheduler::ChunkPermit = match tokio::select! {
+                biased;
+                _ = task_info.cancellation_token.cancelled() => None,
+                permit = budget_scheduler.acquire_chunk_permit(
                     task_uid,
                     crate::downloader::budget_scheduler::BudgetKind::Download,
-                )
-                .await
-            {
+                ) => permit,
+            } {
                 Some(p) => p,
                 None => {
-                    error!(
+                    if !task_info.cancellation_token.is_cancelled() {
+                        error!(
                         "budget_account_missing: BudgetScheduler 启用但 task uid={} 未注册（download）；\
                          跳过此分片调度。生命周期入口（登录/seed）应在调度前保证账号已注册。",
                         task_uid.raw()
                     );
+                    }
 
                     // 回滚已预占的状态（与上传侧对称）：
                     // 1) chunk 取消 downloading 标记
@@ -1272,11 +1390,11 @@ impl ChunkScheduler {
                 task_info.folder_progress_tx.clone(), // 🔥 文件夹进度通知发送器
                 task_info.backup_notification_tx.clone(), // 🔥 备份任务统一通知发送器
                 Some(task_info.slot_touch_throttler.clone()), // 🔥 任务级共享槽位刷新节流器
-                task_info.max_retries, // 🔥 链接级重试次数（从配置读取）
-                task_info.fallback_mgr.clone(), // 🔥 代理故障回退管理器
-                task_info.http11_trigger.clone(), // 🔥 HTTP/2 降级触发器
+                task_info.max_retries,                // 🔥 链接级重试次数（从配置读取）
+                task_info.fallback_mgr.clone(),       // 🔥 代理故障回退管理器
+                task_info.http11_trigger.clone(),     // 🔥 HTTP/2 降级触发器
             )
-                .await;
+            .await;
 
             // 释放全局活跃分片计数
             global_active_count.fetch_sub(1, Ordering::SeqCst);
@@ -1398,7 +1516,9 @@ impl ChunkScheduler {
                                     "[分片线程{}] 分片 #{} Transient 失败，冷却 {}ms 后重试: {}",
                                     slot_id, chunk_index, capped, e
                                 );
-                                ChunkFailureAction::Cooldown(std::time::Duration::from_millis(capped))
+                                ChunkFailureAction::Cooldown(std::time::Duration::from_millis(
+                                    capped,
+                                ))
                             }
                             ChunkDownloadFailure::ServerThrottled(_) => {
                                 // 服务端限流：更长退避 1s → 10s
@@ -1408,7 +1528,9 @@ impl ChunkScheduler {
                                     "[分片线程{}] 分片 #{} ServerThrottled 失败，冷却 {}ms 后重试: {}",
                                     slot_id, chunk_index, capped, e
                                 );
-                                ChunkFailureAction::Cooldown(std::time::Duration::from_millis(capped))
+                                ChunkFailureAction::Cooldown(std::time::Duration::from_millis(
+                                    capped,
+                                ))
                             }
                             ChunkDownloadFailure::Fatal(_) => {
                                 warn!(
@@ -1432,7 +1554,8 @@ impl ChunkScheduler {
                         // 才 mark_deferred（让它等其他分片完成）
                         let should_defer_now = matches!(
                             e,
-                            ChunkDownloadFailure::Transient(_) | ChunkDownloadFailure::ServerThrottled(_)
+                            ChunkDownloadFailure::Transient(_)
+                                | ChunkDownloadFailure::ServerThrottled(_)
                         ) && chunk_retries >= max_schedule_retries;
 
                         if should_defer_now {
@@ -1486,15 +1609,14 @@ impl ChunkScheduler {
                                 );
 
                                 if let Some(ref tx) = task_info.requeue_tx {
-                                    let _ = tx.send(
-                                        crate::downloader::manager::AutoRequeueRequest {
+                                    let _ =
+                                        tx.send(crate::downloader::manager::AutoRequeueRequest {
                                             task_id: task_id.clone(),
                                             reason: format!(
                                                 "连续 {} 次 chunk 失败",
                                                 task_fail_count
                                             ),
-                                        },
-                                    );
+                                        });
                                 } else {
                                     error!(
                                         "任务 {} 达连续失败阈值但 requeue_tx 缺失，无法退回等待队列",
@@ -1523,8 +1645,12 @@ impl ChunkScheduler {
         task_info: &TaskScheduleInfo,
         decrypt_result: Result<()>,
         my_epoch: u64,
-        task_completed_tx: &Arc<RwLock<Option<mpsc::UnboundedSender<(String, String, u64, u64, bool)>>>>,
-        backup_notification_tx: &Arc<RwLock<Option<mpsc::UnboundedSender<BackupTransferNotification>>>>,
+        task_completed_tx: &Arc<
+            RwLock<Option<mpsc::UnboundedSender<(String, String, u64, u64, bool)>>>,
+        >,
+        backup_notification_tx: &Arc<
+            RwLock<Option<mpsc::UnboundedSender<BackupTransferNotification>>>,
+        >,
         waiting_queue_trigger: &Arc<RwLock<Option<mpsc::UnboundedSender<()>>>>,
     ) {
         // 🔥 原子判定：在同一把锁内完成"Paused / epoch 短路检查"+"写终态"两件事，
@@ -1597,13 +1723,11 @@ impl ChunkScheduler {
         }
 
         // 🔥 同时取出 owner_uid 用于事件
-        let (outcome, owner_uid_raw) = {
+        let (outcome, owner_uid_raw, notify_ctx) = {
             let mut t = task_info.task.lock().await;
             let owner_uid_raw = t.owner_uid.raw();
 
-            let outcome = if t.status == crate::downloader::TaskStatus::Paused
-                || t.decrypt_epoch != my_epoch
-            {
+            let outcome = if t.finalize_is_stale(my_epoch) {
                 CompletionOutcome::Stale
             } else if let Err(ref e) = decrypt_result {
                 // 🔥 文案修正：明文文件根本不走解密，收尾阶段只有 finalize（rename）。
@@ -1629,7 +1753,15 @@ impl ChunkScheduler {
                     total_size: t.total_size,
                 }
             };
-            (outcome, owner_uid_raw)
+            // 消息通知上下文：完成后任务马上会被移出 DownloadManager.tasks，通知的后台
+            // 任务再按 id 查必然落空（丢文件名 / 本地路径），趁还持有任务时快照一份
+            // （文件夹子任务 / 备份任务不单独通知，不必快照）
+            let notify_ctx = (!matches!(outcome, CompletionOutcome::Stale)
+                && t.group_id.is_none()
+                && !t.is_backup
+                && crate::notification::is_active())
+            .then(|| crate::notification::download_task_context(&t));
+            (outcome, owner_uid_raw, notify_ctx)
         };
 
         // Stale 分支：跳过一切终态副作用，任务保持当前状态等用户恢复或新协程接手
@@ -1661,6 +1793,10 @@ impl ChunkScheduler {
         // 发布任务事件
         if !is_backup {
             if let Some(ref ws_manager) = task_info.ws_manager {
+                // 必须在发事件之前登记：事件发布时通知模块同步取走
+                if let Some(ctx) = notify_ctx {
+                    crate::notification::remember_download_context(task_id, ctx);
+                }
                 if let Some(ref error_msg) = decrypt_error {
                     ws_manager.send_if_subscribed(
                         TaskEvent::Download(DownloadEvent::Failed {
@@ -1708,14 +1844,18 @@ impl ChunkScheduler {
                     debug!("下载任务 {} 已从 DownloadManager.tasks 中移除", task_id);
                 }
             } else {
-                debug!("分享直下任务 {} 完成，保留在内存中等待转存管理器清理", task_id);
+                debug!(
+                    "分享直下任务 {} 完成，保留在内存中等待转存管理器清理",
+                    task_id
+                );
             }
         } else {
             if let Some(ref pm) = task_info.persistence_manager {
-                if let Err(e) = pm.lock().await.update_task_error(
-                    task_id,
-                    decrypt_error.clone().unwrap_or_default()
-                ) {
+                if let Err(e) = pm
+                    .lock()
+                    .await
+                    .update_task_error(task_id, decrypt_error.clone().unwrap_or_default())
+                {
                     warn!("更新下载任务错误信息失败: {}", e);
                 }
             }
@@ -1740,7 +1880,13 @@ impl ChunkScheduler {
             let tx_guard = task_completed_tx.read().await;
             if let Some(tx) = tx_guard.as_ref() {
                 let is_success = decrypt_error.is_none();
-                if let Err(e) = tx.send((gid.clone(), task_id.to_string(), fs_id, task_info.total_size, is_success)) {
+                if let Err(e) = tx.send((
+                    gid.clone(),
+                    task_id.to_string(),
+                    fs_id,
+                    task_info.total_size,
+                    is_success,
+                )) {
                     error!("发送任务完成通知失败: {}", e);
                 }
             }
@@ -1776,110 +1922,86 @@ impl ChunkScheduler {
         }
     }
 
-    /// 下载完成后：校验临时文件大小和 MD5 → 重命名为最终路径
+    /// 下载完成后：校验临时文件大小和 MD5 → 原子重命名为最终路径
     ///
-    /// 兼容旧任务：如果 output_path == local_path（旧任务直接写最终文件），原地校验
+    /// - 兼容旧任务：output_path == local_path（旧任务直接写最终文件）时原地校验，rename 为同路径空操作。
+    /// - 重复的收尾协程靠 `output_finalized` 去重。MD5 校验可能持续较久，不全程持任务锁，
+    ///   而是在 rename 前持锁复查：先到者 rename 并置位，后到者（含校验中途临时文件已被
+    ///   先到者移走而读取失败的）按已完成处理。
+    /// - 同目录 rename 原子替换已有的正式文件（Windows 下为 MOVEFILE_REPLACE_EXISTING）。
+    ///   不能先删旧文件：rename 一旦失败，用户原有的同名文件就没有了。
     async fn finalize_download_output(task_info: &TaskScheduleInfo, my_epoch: u64) -> Result<()> {
         let (final_path, expected_md5) = {
             let task = task_info.task.lock().await;
+            if task.output_finalized {
+                info!(
+                    "任务 {} 的下载产物已收尾，跳过重复收尾: {:?}",
+                    task.id, task.local_path
+                );
+                return Ok(());
+            }
             (task.local_path.clone(), task.expected_md5.clone())
         };
 
-        // 旧任务兼容：output_path 等于 final_path 时，只做大小校验
-        if task_info.output_path == final_path {
-            let metadata = tokio::fs::metadata(&final_path)
+        let verified: Result<()> = async {
+            let metadata = tokio::fs::metadata(&task_info.output_path)
                 .await
-                .context("获取最终文件元数据失败")?;
+                .context("获取临时下载文件元数据失败")?;
             if metadata.len() != task_info.total_size {
                 anyhow::bail!(
-                    "文件大小不匹配: 实际 {} bytes, 期望 {} bytes (路径: {:?})",
+                    "临时下载文件大小不匹配: 实际 {} bytes, 期望 {} bytes (路径: {:?})",
                     metadata.len(),
                     task_info.total_size,
-                    final_path
+                    task_info.output_path
                 );
             }
             Self::verify_download_md5(
                 task_info,
-                &final_path,
+                &task_info.output_path,
                 expected_md5.as_deref(),
                 my_epoch,
             )
-            .await?;
-            if Self::finalize_is_stale(task_info, my_epoch).await {
+            .await
+        }
+        .await;
+        if let Err(e) = verified {
+            if task_info.task.lock().await.output_finalized {
+                info!(
+                    "任务 {} 校验期间已由另一收尾协程完成 rename，按已完成处理",
+                    task_info.task_id
+                );
                 return Ok(());
             }
-            return Ok(());
+            return Err(e);
         }
 
-        // 新任务：校验临时文件大小
-        let metadata = match tokio::fs::metadata(&task_info.output_path).await {
-            Ok(m) => m,
-            Err(e) => {
-                // 🔥 幂等：临时文件已不存在，但最终文件已就位且大小正确 →
-                // 说明同一任务的另一个收尾协程已经完成 rename（双 finalize race），
-                // 按"已完成"处理而不是报「获取临时下载文件元数据失败」误标失败。
-                if let Ok(final_meta) = tokio::fs::metadata(&final_path).await {
-                    if final_meta.len() == task_info.total_size {
-                        Self::verify_download_md5(
-                            task_info,
-                            &final_path,
-                            expected_md5.as_deref(),
-                            my_epoch,
-                        )
-                        .await?;
-                        if Self::finalize_is_stale(task_info, my_epoch).await {
-                            return Ok(());
-                        }
-                        info!(
-                            "临时文件已不存在但最终文件已就位且大小正确，判定为已完成（幂等收尾）: {:?}",
-                            final_path
-                        );
-                        return Ok(());
-                    }
-                }
-                return Err(e).context("获取临时下载文件元数据失败");
-            }
-        };
-        if metadata.len() != task_info.total_size {
-            anyhow::bail!(
-                "临时下载文件大小不匹配: 实际 {} bytes, 期望 {} bytes (路径: {:?})",
-                metadata.len(),
-                task_info.total_size,
-                task_info.output_path
+        // 持锁完成「复查 → rename → 置位」，不存在"已 rename、未置位"的可见窗口
+        let mut task = task_info.task.lock().await;
+        if task.output_finalized {
+            info!(
+                "任务 {} 的下载产物已收尾，跳过重复收尾: {:?}",
+                task.id, task.local_path
             );
-        }
-
-        Self::verify_download_md5(
-            task_info,
-            &task_info.output_path,
-            expected_md5.as_deref(),
-            my_epoch,
-        )
-        .await?;
-        if Self::finalize_is_stale(task_info, my_epoch).await {
             return Ok(());
         }
-
-        // 如果最终路径已存在（异常残留），先删除
-        if final_path.exists() {
-            tokio::fs::remove_file(&final_path)
-                .await
-                .context("清理旧的最终文件失败")?;
-            warn!("检测到已存在的最终文件，已先删除再重命名: {:?}", final_path);
+        if task.finalize_is_stale(my_epoch) {
+            return Ok(());
         }
-
         tokio::fs::rename(&task_info.output_path, &final_path)
             .await
             .context("重命名临时下载文件失败")?;
-        info!("✅ 临时文件已重命名: {:?} -> {:?}", task_info.output_path, final_path);
+        task.output_finalized = true;
+        info!(
+            "✅ 临时文件已重命名: {:?} -> {:?}",
+            task_info.output_path, final_path
+        );
 
         Ok(())
     }
 
+    /// 本收尾协程是否已过期（任务被删除 / 暂停 / epoch 已失效）
     async fn finalize_is_stale(task_info: &TaskScheduleInfo, my_epoch: u64) -> bool {
-        let task = task_info.task.lock().await;
-        task.status == crate::downloader::TaskStatus::Paused
-            || task.decrypt_epoch != my_epoch
+        task_info.task.lock().await.finalize_is_stale(my_epoch)
     }
 
     /// 对完整下载文件做流式 MD5 校验。校验失败时清空断点记录，确保用户重试
@@ -1911,15 +2033,8 @@ impl ChunkScheduler {
             return Ok(());
         }
 
-        let total_chunks = task_info.chunk_manager.lock().await.chunks().len();
         if let Some(ref pm) = task_info.persistence_manager {
-            if let Err(e) = pm
-                .lock()
-                .await
-                .reset_download_progress(&task_info.task_id, total_chunks)
-            {
-                error!("清空损坏文件的下载断点失败: task_id={}, error={}", task_info.task_id, e);
-            }
+            pm.lock().await.reset_download_progress(&task_info.task_id);
         }
         {
             let mut task = task_info.task.lock().await;
@@ -1954,6 +2069,9 @@ impl ChunkScheduler {
         // 🔥 同时取出 owner_uid 用于事件
         let (local_path, task_id, group_id, is_backup, owner_uid_raw) = {
             let task = task_info.task.lock().await;
+            if task.finalize_is_stale(my_epoch) {
+                return Ok(());
+            }
             (
                 task.local_path.clone(),
                 task.id.clone(),
@@ -1970,7 +2088,8 @@ impl ChunkScheduler {
             .unwrap_or("")
             .to_string(); // 转换为 String 避免借用问题
 
-        let is_encrypted_by_name = crate::downloader::task::DownloadTask::detect_encrypted_filename(&filename);
+        let is_encrypted_by_name =
+            crate::downloader::task::DownloadTask::detect_encrypted_filename(&filename);
 
         // 检查文件头魔数
         let is_encrypted_by_content = if local_path.exists() {
@@ -2013,14 +2132,19 @@ impl ChunkScheduler {
             };
 
             // 如果有 key_version 且有 encryption_config_store，尝试获取对应版本的密钥
-            if let (Some(version), Some(ref config_store)) = (key_version, &task_info.encryption_config_store) {
+            if let (Some(version), Some(ref config_store)) =
+                (key_version, &task_info.encryption_config_store)
+            {
                 match config_store.get_key_by_version(version) {
                     Ok(Some(key_info)) => {
                         info!(
                             "任务 {} 使用 key_version={} 的密钥进行解密",
                             task_id, version
                         );
-                        match EncryptionService::from_base64_key(&key_info.master_key, key_info.algorithm) {
+                        match EncryptionService::from_base64_key(
+                            &key_info.master_key,
+                            key_info.algorithm,
+                        ) {
                             Ok(service) => Arc::new(service),
                             Err(e) => {
                                 warn!(
@@ -2031,7 +2155,10 @@ impl ChunkScheduler {
                                 match &task_info.encryption_service {
                                     Some(service) => service.clone(),
                                     None => {
-                                        warn!("任务 {} 是加密文件但没有配置加密服务，跳过解密", task_id);
+                                        warn!(
+                                            "任务 {} 是加密文件但没有配置加密服务，跳过解密",
+                                            task_id
+                                        );
                                         return Ok(());
                                     }
                                 }
@@ -2082,11 +2209,12 @@ impl ChunkScheduler {
         info!("🔐 任务 {} 检测到加密文件，开始解密...", task_id);
 
         // 3. 更新任务状态为解密中
-        {
-            let mut task = task_info.task.lock().await;
-            task.is_encrypted = true;
-            task.mark_decrypting();
+        let mut decrypting_task = task_info.task.lock().await;
+        if decrypting_task.finalize_is_stale(my_epoch) {
+            return Ok(());
         }
+        decrypting_task.is_encrypted = true;
+        decrypting_task.mark_decrypting();
 
         // 4. 发送状态变更事件
         if is_backup {
@@ -2115,6 +2243,8 @@ impl ChunkScheduler {
                 );
             }
         }
+
+        drop(decrypting_task);
 
         // 5. 生成解密后的文件路径（优先使用映射表中的原始文件名）
         //
@@ -2173,7 +2303,8 @@ impl ChunkScheduler {
         //         硬检查（见 7.5）。
         {
             let t = task_info.task.lock().await;
-            if t.status == crate::downloader::TaskStatus::Paused {
+            if t.status == crate::downloader::TaskStatus::Paused || t.deletion_token.is_cancelled()
+            {
                 info!(
                     "任务 {} 解密预检：已被外部暂停，跳过 spawn_blocking 与后续收尾",
                     task_id
@@ -2202,15 +2333,17 @@ impl ChunkScheduler {
         let attempt_decrypted_path_for_decrypt = attempt_decrypted_path.clone();
         let filename_clone = filename.clone();
 
-        let _decrypt_result = tokio::task::spawn_blocking(move || {
-            encryption_service.decrypt_file_with_progress(
+        let deletion_token = task_info.task.lock().await.deletion_token.clone();
+        let decrypt_result = tokio::task::spawn_blocking(move || {
+            encryption_service.decrypt_file_with_progress_cancellable(
                 &local_path_for_decrypt,
                 &attempt_decrypted_path_for_decrypt,
                 move |processed, total| {
                     let progress = (processed as f64 / total as f64) * 100.0;
 
-                    // 🔥 进度回调内 Paused / epoch 短路：spawn_blocking 内部的 CPU 解密
-                    //    无法被强制中断（依赖第三方解密库实现），但用户在解密期间暂停
+                    // Paused/epoch suppress old progress; deletion additionally
+                    // stops CPU decryption at the next encrypted-chunk boundary.
+                    //    用户在解密期间暂停
                     //    文件夹（或快速恢复后启动新协程使本协程 epoch 失效）后，
                     //    我们应避免继续推送 DecryptProgress 事件误导前端进度条
                     //    （前端会持续看到 Paused 任务的进度仍在跳动；或新协程的进度
@@ -2218,17 +2351,16 @@ impl ChunkScheduler {
                     //    同样把 update_decrypt_progress 也跳过，避免 task 字段被无意义更新。
                     //
                     //    用 try_lock 而不是 lock：进度回调高频触发，避免阻塞解密计算。
-                    //    try_lock 失败时保守地按"未暂停"处理，下一次回调通常能拿到锁纠正；
-                    //    最坏情况是少数几次进度事件多发出去，不会破坏正确性。
-                    if let Ok(mut task) = task_clone.try_lock() {
-                        if task.status == crate::downloader::TaskStatus::Paused
-                            || task.decrypt_epoch != my_epoch
-                        {
-                            // 已暂停或已过期：不更新进度、不发事件，让 CPU 计算无声地跑完
-                            return;
-                        }
-                        task.update_decrypt_progress(progress);
+                    //    try_lock 失败时跳过本帧，避免删除期间锁竞争后仍发送进度。
+                    let Ok(mut task) = task_clone.try_lock() else {
+                        return;
+                    };
+                    if task.finalize_is_stale(my_epoch) {
+                        return;
                     }
+                    task.update_decrypt_progress(progress);
+                    // Keep the lock through synchronous event publication so
+                    // deletion cannot claim this task before a late progress frame.
 
                     // 发送解密进度事件
                     if is_backup {
@@ -2261,10 +2393,18 @@ impl ChunkScheduler {
                         }
                     }
                 },
+                move || deletion_token.is_cancelled(),
             )
         })
-            .await
-            .map_err(|e| anyhow::anyhow!("解密任务执行失败: {}", e))??;
+        .await
+        .map_err(|e| anyhow::anyhow!("解密任务执行失败: {}", e))
+        .and_then(|result| result);
+        if let Err(error) = decrypt_result {
+            // The blocking writer has exited; only now is removing its partial
+            // attempt safe. In particular cancellation must not leak this file.
+            let _ = tokio::fs::remove_file(&attempt_decrypted_path).await;
+            return Err(error);
+        }
 
         // 🔥 7.5 spawn_blocking 后的硬检查：删除加密文件 / 改 local_path / 持久化
         //         三大破坏性操作前的最后防线，同时校验 Paused 与 epoch。
@@ -2307,7 +2447,7 @@ impl ChunkScheduler {
         {
             let t = task_info.task.lock().await;
             let is_paused = t.status == crate::downloader::TaskStatus::Paused;
-            let is_stale = t.decrypt_epoch != my_epoch;
+            let is_stale = t.decrypt_epoch != my_epoch || t.deletion_token.is_cancelled();
             let current_epoch = t.decrypt_epoch;
             drop(t);
 
@@ -2338,28 +2478,13 @@ impl ChunkScheduler {
             }
         }
 
-        // 🔥 7.7 R21+R24: 通过所有 stale check，把 attempt rename 到 final decrypted_path
+        // 🔥 7.7 R21: 通过所有 stale check，把 attempt rename 到 final decrypted_path
         //
         // R21：rename 是单 fs 操作（同目录同盘），原子性较好。
         //
-        // 🔥 R24: rename 之前主动尝试删除可能残留的旧 final（恢复路径自我修复）
-        //
-        //   场景：上一轮"暂停 → R23 stale 清理失败"留下的旧 final 文件。
-        //   `tokio::fs::rename`（即 `std::fs::rename`）在 Windows 上对已存在
-        //   目标文件的行为是 platform-dependent 的——较旧的 Rust 版本会直接
-        //   失败（`ERROR_ALREADY_EXISTS`）。
-        //
-        //   主动删除 + rename 不是单一原子操作，但本轮的并发隔离已经由 R20
-        //   epoch 机制 + R21 attempt-scoped 路径完整覆盖：
-        //     - 物理上不可能有其他协程在"主动删 final → rename"的微秒级窗口
-        //       内 rename 上来（详见 R23 安全性分析）。
-        //     - 主动删除失败时（旧 final 不存在，最常见）忽略错误继续 rename。
-        //     - 主动删除成功但旧 final 因 OS 占用持续无法删除时，rename 仍会
-        //       失败 → handle_task_completion 走 Failed 分支，用户能看到错误。
-        //
-        //   这一步对正常路径（首次解密、final 不存在）无副作用：remove_file
-        //   返回 NotFound，被 `let _ =` 静默忽略，rename 直接成功。
-        let _ = tokio::fs::remove_file(&decrypted_path).await;
+        // rename 直接原子替换已存在的 final（`std::fs::rename` 在 Windows 上使用
+        // MOVEFILE_REPLACE_EXISTING）。不先删旧 final：decrypted_path 可能是用户
+        // 已有的同名文件，rename 失败时必须保持其完好。
         if let Err(e) = tokio::fs::rename(&attempt_decrypted_path, &decrypted_path).await {
             // rename 失败时清理 attempt 残留（避免磁盘垃圾），返回错误让上层按解密失败处理
             let _ = tokio::fs::remove_file(&attempt_decrypted_path).await;
@@ -2387,7 +2512,7 @@ impl ChunkScheduler {
         //
         //   1. 这里在同一锁段内做：
         //      - 最后一次 stale check（status=Paused 或 epoch≠my）
-        //        → **R23**: stale 时**必须删 final**（详见下方安全性分析），
+        //        → stale 时保留 final（见下方说明），
         //          return Ok(())
         //      - 通过时：
         //        - 置位 `task.decrypt_committed = true`（"这个任务已经过原子提交，
@@ -2407,83 +2532,36 @@ impl ChunkScheduler {
         //
         // 三种 race 边界完整闭合：
         //   a. cancel 在 7.8 锁段之前：committed 还是 false，cancel 正常翻 Paused +
-        //      invalidate_decrypt_epoch；7.8 锁内看到 stale，return Ok()，删 final。
+        //      invalidate_decrypt_epoch；7.8 锁内看到 stale，return Ok()，保留 final。
         //   b. cancel 在 7.8 锁段之后：committed 已是 true，cancel 跳过任务。
         //      本协程无中断完成 step 8 / 10 / 11。
         //   c. cancel 与 7.8 锁段竞争：锁是顺序化的，要么 a 要么 b。
         //
-        // 🔥 R23: stale 分支为何必须删 final（推翻 R22 注释里的"不动 final"建议）
+        // 🔥 stale 分支保留 final，不删除
         //
-        // 平台问题：`tokio::fs::rename` 调用 `std::fs::rename`，在 Windows 上对
-        // 已存在目标文件的行为是 platform-dependent 的——较旧的 Rust 版本会直接
-        // 失败（`ERROR_ALREADY_EXISTS`）。如果 stale 分支保留 final，下一次用户
-        // 恢复任务时新协程仍生成同一 `decrypted_path`，最后跑到 7.7 rename 时会
-        // 在 Windows 上稳定失败，整个解密流程卡死。
-        //
-        // 安全性分析（删 final 不会破坏其他协程）：
-        // - 7.7 rename 已经把 attempt → final，本协程是这个 final 的拥有者。
-        // - 其他协程要把它们自己的 attempt rename 到同一 final，必须先经过
-        //   完整的 finalize_download_output → step 1-7 → spawn_blocking CPU 解密
-        //   （秒级到分钟级）→ 7.5 stale check → 7.7 rename。
-        // - 而本协程从 7.7 rename 完成到 7.8 lock 是**微秒级**窗口（rename 是单
-        //   系统调用，lock 是 tokio Mutex 异步原语）。
-        // - 物理上不可能有其他协程在这微秒级窗口里完成自己的完整流程并 rename
-        //   覆盖 final——除非新协程在 cancel 之前就已经存在并跑到 7.7，但
-        //   "新协程"的定义就是 cancel 之后才 spawn 的，时序上不可能。
-        // - 所以 7.8 stale 分支删 final = 删自己刚 rename 上去的文件，与其他
-        //   协程隔离。
-        //
-        // 这与 R21 的 7.5 stale 分支（"不删共享 final"）是不同语境：7.5 阶段
-        // 本协程还没 rename，final 是别人留的，删别人的会破坏并发；7.8 阶段
-        // final 是本协程刚放的，删自己的是清理职责。
+        // 7.7 rename 后 decrypted_path 上是本协程完整解密出的新文件，它已经原子替换了
+        // 用户原有的同名文件（如有）。此时再删 final，新旧两份内容都会丢失。
+        // 早先删除 final 的理由是"Windows 上 rename 无法覆盖已存在目标"，但
+        // `std::fs::rename` 在 Windows 上使用 MOVEFILE_REPLACE_EXISTING，恢复后新协程
+        // 的 7.7 rename 可以直接覆盖这个 final，因此保留它是安全的。
         let original_size_for_completion = original_size;
         {
             let mut task = task_info.task.lock().await;
             let is_paused = task.status == crate::downloader::TaskStatus::Paused;
-            let is_stale = task.decrypt_epoch != my_epoch;
+            let is_stale = task.decrypt_epoch != my_epoch || task.deletion_token.is_cancelled();
             let current_epoch = task.decrypt_epoch;
 
             if is_paused || is_stale {
                 drop(task);
                 if is_stale {
                     info!(
-                        "任务 {} rename 后发现本协程 epoch={} 已过期（当前={}）；\
-                         删除本协程刚 rename 上去的 final {:?} 让恢复路径清洁",
+                        "任务 {} rename 后发现本协程 epoch={} 已过期（当前={}）；保留已解密的 final {:?}，不改任务状态",
                         task_id, my_epoch, current_epoch, decrypted_path
                     );
                 } else {
                     info!(
-                        "任务 {} rename 后发现已被外部暂停；\
-                         删除本协程刚 rename 上去的 final {:?} 让恢复时新协程能 rename 成功",
+                        "任务 {} rename 后发现已被外部暂停；保留已解密的 final {:?}，恢复时新协程会重新解密并原子覆盖",
                         task_id, decrypted_path
-                    );
-                }
-                // 🔥 R23: 删本协程刚 rename 上去的 final，避免下次恢复时
-                //         新协程的 7.7 rename 在 Windows 上失败。
-                //         加密文件未删（step 8 还没执行），用户恢复后新协程会
-                //         重新解密 → 新 attempt → rename 到不存在的 final → 成功。
-                //
-                // 🔥 R24: 删除失败提升为 warn 级别（不再是 debug 静默吞掉）
-                //
-                // 删除失败可能场景：杀毒软件扫描占用 / Windows Search 索引锁 /
-                // 用户在文件管理器里预览 / 其它进程持有句柄。在这些情况下：
-                //   - Unix：下次 rename 会原子覆盖（rename(2) 即使目标存在也能替换）
-                //   - Windows：下次 rename 可能仍因 final 存在而失败
-                //
-                // 配套防线（R24）：新协程 7.7 rename 之前会主动尝试删除可能残留
-                // 的旧 final 做"恢复路径自我修复"。即使本次 stale 清理失败，
-                // 只要恢复时 OS 占用已释放，自我修复仍能让 rename 成功。
-                //
-                // 这里用 warn 而非 error/Failed：
-                //   - 不直接让任务进 Failed（用户体感"暂停操作让任务失败"反直觉）
-                //   - 但日志可见，运维能在监控里发现"暂停后清理 final 失败"的模式
-                //   - 真正不可恢复时由 R24 自我修复路径或 handle_task_completion 走 Failed
-                if let Err(e) = tokio::fs::remove_file(&decrypted_path).await {
-                    warn!(
-                        "stale 分支删除 final 失败：{:?}（路径: {:?}）。\
-                         残留 final 可能导致 Windows 下次恢复时 rename 失败；\
-                         R24 在新协程 rename 之前会主动尝试再次删除做自我修复。",
-                        e, decrypted_path
                     );
                 }
                 return Ok(());
@@ -2511,7 +2589,11 @@ impl ChunkScheduler {
 
         // 10. 🔥 更新持久化文件中的本地路径（解密后的路径）
         if let Some(ref pm) = task_info.persistence_manager {
-            if let Err(e) = pm.lock().await.update_local_path(&task_id, decrypted_path.clone()) {
+            if let Err(e) = pm
+                .lock()
+                .await
+                .update_local_path(&task_id, decrypted_path.clone())
+            {
                 warn!("更新持久化本地路径失败: {}", e);
             } else {
                 debug!("已更新持久化本地路径: {:?}", decrypted_path);
@@ -2537,7 +2619,10 @@ impl ChunkScheduler {
             }
         }
 
-        info!("✅ 任务 {} 解密完成，原始大小: {} bytes", task_id, original_size);
+        info!(
+            "✅ 任务 {} 解密完成，原始大小: {} bytes",
+            task_id, original_size
+        );
 
         Ok(())
     }
@@ -2574,8 +2659,8 @@ impl ChunkScheduler {
         // 如果没有映射信息，使用默认命名规则（向后兼容）
         if crate::downloader::task::DownloadTask::detect_encrypted_filename(filename) {
             // 从加密文件名提取 UUID
-            let uuid = EncryptionService::extract_uuid_from_encrypted_name(filename)
-                .unwrap_or("unknown");
+            let uuid =
+                EncryptionService::extract_uuid_from_encrypted_name(filename).unwrap_or("unknown");
             parent.join(format!("decrypted_{}", uuid))
         } else {
             // 移除 .bkup 扩展名
@@ -2625,13 +2710,18 @@ impl ChunkScheduler {
             // 获取任务状态和进度
             let (status, progress_bytes, total_bytes) = {
                 let task = task_info.task.lock().await;
-                (task.status.clone(), task.downloaded_size, task_info.total_size)
+                (
+                    task.status.clone(),
+                    task.downloaded_size,
+                    task_info.total_size,
+                )
             };
 
             // 过滤：只包含正在下载且未完成的任务
             // status == Downloading: 任务正在下载中（包括 progress = 0 的情况）
             // progress < total: 尚未完成
-            if status == crate::downloader::TaskStatus::Downloading && progress_bytes < total_bytes {
+            if status == crate::downloader::TaskStatus::Downloading && progress_bytes < total_bytes
+            {
                 let speed = {
                     let calc = task_info.speed_calc.lock().await;
                     calc.speed()
@@ -2672,6 +2762,118 @@ mod tests {
         );
     }
 
+    /// 以任务当前 epoch 调用收尾（测试里没有并发的暂停 / 恢复）
+    async fn finalize_now(info: &TaskScheduleInfo) -> Result<()> {
+        let epoch = info.task.lock().await.decrypt_epoch;
+        ChunkScheduler::finalize_download_output(info, epoch).await
+    }
+
+    async fn issue192_schedule_info(
+        task: Arc<Mutex<DownloadTask>>,
+        token: CancellationToken,
+    ) -> TaskScheduleInfo {
+        let t = task.lock().await;
+        let mut chunks =
+            crate::downloader::ChunkManager::new(t.total_size, t.total_size, t.owner_uid);
+        chunks.mark_completed(0);
+        TaskScheduleInfo {
+            task_id: t.id.clone(),
+            task: task.clone(),
+            chunk_manager: Arc::new(Mutex::new(chunks)),
+            speed_calc: Arc::new(Mutex::new(
+                crate::downloader::SpeedCalculator::with_default_window(),
+            )),
+            client: Arc::new(std::sync::RwLock::new(reqwest::Client::new())),
+            cookie: String::new(),
+            referer: None,
+            url_health: Arc::new(Mutex::new(UrlHealthManager::new(vec![], vec![]))),
+            output_path: crate::downloader::engine::build_download_temp_path(&t.local_path, &t.id),
+            chunk_size: t.total_size,
+            total_size: t.total_size,
+            cancellation_token: token,
+            active_chunk_count: Arc::new(AtomicUsize::new(0)),
+            consecutive_chunk_failures: Arc::new(AtomicU32::new(0)),
+            max_concurrent_chunks: 1,
+            persistence_manager: None,
+            ws_manager: None,
+            progress_throttler: Arc::new(ProgressThrottler::default()),
+            folder_progress_tx: None,
+            backup_notification_tx: None,
+            slot_id: None,
+            is_borrowed_slot: false,
+            task_slot_pool: None,
+            encryption_service: None,
+            snapshot_manager: None,
+            encryption_config_store: None,
+            manager_tasks: Some(Arc::new(RwLock::new(HashMap::new()))),
+            max_retries: 1,
+            fallback_mgr: None,
+            slot_touch_throttler: Arc::new(crate::task_slot_pool::SlotTouchThrottler::new(
+                Arc::new(crate::task_slot_pool::TaskSlotPool::new(1)),
+                t.id.clone(),
+            )),
+            requeue_tx: None,
+            http11_trigger: None,
+            folder_manager: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn test_issue192_deleted_finalizer_cannot_complete_or_remove_task() {
+        for fresh_epoch_snapshot in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let mut t = DownloadTask::new(
+                1,
+                "/test".into(),
+                dir.path().join("test"),
+                4,
+                crate::auth::Uid::default(),
+            );
+            t.mark_downloading();
+            let original_epoch = t.decrypt_epoch;
+            t.request_delete();
+            // A queued finalizer can snapshot after delete; the dedicated intent
+            // must still suppress it even though the epoch would match.
+            let epoch = if fresh_epoch_snapshot {
+                t.decrypt_epoch
+            } else {
+                original_epoch
+            };
+            let id = t.id.clone();
+            let task = Arc::new(Mutex::new(t));
+            let info = issue192_schedule_info(task.clone(), CancellationToken::new()).await;
+            info.manager_tasks
+                .as_ref()
+                .unwrap()
+                .write()
+                .await
+                .insert(id.clone(), task.clone());
+            let (tx, mut rx) = mpsc::unbounded_channel();
+            ChunkScheduler::handle_task_completion(
+                &id,
+                &info,
+                Ok(()),
+                epoch,
+                &Arc::new(RwLock::new(None)),
+                &Arc::new(RwLock::new(Some(tx))),
+                &Arc::new(RwLock::new(None)),
+            )
+            .await;
+            assert_eq!(
+                task.lock().await.status,
+                crate::downloader::TaskStatus::Downloading
+            );
+            assert!(info
+                .manager_tasks
+                .as_ref()
+                .unwrap()
+                .read()
+                .await
+                .contains_key(&id));
+            assert!(rx.try_recv().is_err());
+        }
+    }
+
     /// 任务数变化的判定边界
     ///
     /// 回归用例：历史实现只处理「增加」，兄弟子任务完成或另一个任务暂停后
@@ -2705,7 +2907,7 @@ mod tests {
         let tx = tokio::sync::broadcast::channel::<ConcurrencyChange>(
             CONCURRENCY_CHANGE_CHANNEL_CAPACITY,
         )
-            .0;
+        .0;
         let mut rx = tx.subscribe();
 
         tx.send(ConcurrencyChange::Decreased { from: 2, to: 1 })
@@ -2774,5 +2976,118 @@ mod tests {
         let mut got = vec![s1, s2, s3];
         got.sort();
         assert_eq!(got, vec![1, 2, 3]);
+    }
+    /// 临时文件不见了、正式路径上是同大小的旧文件（哪怕刚刚写入、与任务创建同一秒）：
+    /// 本任务未收尾过，不能当成"另一个收尾协程已完成"，必须报错
+    #[tokio::test]
+    async fn test_finalize_rejects_preexisting_same_size_file_without_temp() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let final_path = dir.path().join("same-size.bin");
+        tokio::fs::write(&final_path, b"old!").await.unwrap();
+        let task = Arc::new(Mutex::new(DownloadTask::new(
+            1,
+            "/same-size.bin".into(),
+            final_path.clone(),
+            4,
+            crate::auth::Uid::default(),
+        )));
+        let info = issue192_schedule_info(task, CancellationToken::new()).await;
+        assert!(!info.output_path.exists());
+
+        assert!(finalize_now(&info)
+            .await
+            .is_err());
+        assert_eq!(tokio::fs::read(&final_path).await.unwrap(), b"old!");
+    }
+
+    /// 双 finalize：另一个收尾协程已把本任务产物 rename 到位，按已完成处理
+    #[tokio::test]
+    async fn test_finalize_idempotent_when_output_already_renamed() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let final_path = dir.path().join("renamed.bin");
+        let task = Arc::new(Mutex::new(DownloadTask::new(
+            1,
+            "/renamed.bin".into(),
+            final_path.clone(),
+            4,
+            crate::auth::Uid::default(),
+        )));
+        let info = issue192_schedule_info(task.clone(), CancellationToken::new()).await;
+        tokio::fs::write(&info.output_path, b"new!").await.unwrap();
+        finalize_now(&info)
+            .await
+            .unwrap();
+        assert!(task.lock().await.output_finalized);
+
+        finalize_now(&info)
+            .await
+            .unwrap();
+        assert_eq!(tokio::fs::read(&final_path).await.unwrap(), b"new!");
+    }
+
+    /// 两个收尾协程并发：都应成功，产物只 rename 一次
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn test_finalize_concurrent_double_finalize_both_succeed() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let final_path = dir.path().join("race.bin");
+        let task = Arc::new(Mutex::new(DownloadTask::new(
+            1,
+            "/race.bin".into(),
+            final_path.clone(),
+            4,
+            crate::auth::Uid::default(),
+        )));
+        let info = Arc::new(issue192_schedule_info(task, CancellationToken::new()).await);
+        tokio::fs::write(&info.output_path, b"new!").await.unwrap();
+
+        let (a, b) = tokio::join!(
+            tokio::spawn({
+                let info = info.clone();
+                async move { finalize_now(&info).await }
+            }),
+            tokio::spawn({
+                let info = info.clone();
+                async move { finalize_now(&info).await }
+            }),
+        );
+        a.unwrap().unwrap();
+        b.unwrap().unwrap();
+        assert_eq!(tokio::fs::read(&final_path).await.unwrap(), b"new!");
+    }
+
+    /// 收尾：临时文件校验失败时旧文件完好；校验通过后原子替换旧文件
+    #[tokio::test]
+    async fn test_finalize_replaces_old_file_only_after_verification() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let final_path = dir.path().join("target.bin");
+        tokio::fs::write(&final_path, b"old-version-content")
+            .await
+            .unwrap();
+        let task = Arc::new(Mutex::new(DownloadTask::new(
+            1,
+            "/target.bin".into(),
+            final_path.clone(),
+            4,
+            crate::auth::Uid::default(),
+        )));
+        let info = issue192_schedule_info(task, CancellationToken::new()).await;
+
+        // 临时文件不完整：校验失败，旧文件保持原样
+        tokio::fs::write(&info.output_path, b"ne").await.unwrap();
+        assert!(finalize_now(&info)
+            .await
+            .is_err());
+        assert_eq!(
+            tokio::fs::read(&final_path).await.unwrap(),
+            b"old-version-content"
+        );
+
+        // 临时文件完整：替换旧文件，临时文件消失
+        tokio::fs::write(&info.output_path, b"new!").await.unwrap();
+        finalize_now(&info)
+            .await
+            .unwrap();
+        assert_eq!(tokio::fs::read(&final_path).await.unwrap(), b"new!");
+        assert!(!info.output_path.exists());
     }
 }

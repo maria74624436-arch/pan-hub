@@ -172,6 +172,8 @@ impl ShareSyncPersistence {
                 failed_count INTEGER NOT NULL DEFAULT 0,
                 skipped_count INTEGER NOT NULL DEFAULT 0,
                 overwritten_count INTEGER NOT NULL DEFAULT 0,
+                excluded_count INTEGER NOT NULL DEFAULT 0,
+                excluded_truncated INTEGER NOT NULL DEFAULT 0,
                 error TEXT,
                 -- run 当前阶段（scanning / diffing / executing）；结束时置 NULL。
                 -- 供 REST 轮询在 WS 断线/页面刷新后仍能显示细化状态。
@@ -233,6 +235,10 @@ impl ShareSyncPersistence {
             // 落库，REST 轮询才能兜底告诉用户「在扫描目录」而不是裸的「运行中」。
             // run 结束时置回 NULL。
             "ALTER TABLE share_sync_runs ADD COLUMN phase TEXT",
+            // 被排除规则剔除的条目数（每条分支只计最上层）与「明细是否因上限截断」。
+            // 老 run 默认 0 = 未记录，与新增前的展示一致。
+            "ALTER TABLE share_sync_runs ADD COLUMN excluded_count INTEGER NOT NULL DEFAULT 0",
+            "ALTER TABLE share_sync_runs ADD COLUMN excluded_truncated INTEGER NOT NULL DEFAULT 0",
             // 多账号隔离：老库（含早期把 share_subscriptions 建在独立库的版本）补 owner_uid 列
             "ALTER TABLE share_subscriptions ADD COLUMN owner_uid INTEGER NOT NULL DEFAULT 0",
             // 快照归属：区分「基线快照」与「某轮 run 的候选快照」。
@@ -879,6 +885,43 @@ impl ShareSyncPersistence {
         versioned_old_path: Option<&str>,
         reason: Option<&str>,
     ) -> Result<i64, ShareSyncError> {
+        self.add_run_item_for_account(
+            run_id,
+            path,
+            action,
+            target,
+            None,
+            transfer_task_id,
+            download_task_id,
+            status,
+            versioned_old_path,
+            reason,
+        )
+    }
+
+    /// 同 [`Self::add_run_item`]，但可标注执行账号。
+    ///
+    /// 跨账号订阅的多条执行腿共用一个 run：给非所属账号的腿把 `target` 记成
+    /// `netdisk@<uid>` / `local@<uid>`，使唯一键 `(run_id, path, target)` 按账号区分，
+    /// 避免「多账号归集」里同一文件在两个账号上的动作互相覆盖。`None` 时与老格式一致。
+    #[allow(clippy::too_many_arguments)]
+    pub fn add_run_item_for_account(
+        &self,
+        run_id: &str,
+        path: &str,
+        action: SyncAction,
+        target: TargetKind,
+        account_uid: Option<u64>,
+        transfer_task_id: Option<&str>,
+        download_task_id: Option<&str>,
+        status: RunItemStatus,
+        versioned_old_path: Option<&str>,
+        reason: Option<&str>,
+    ) -> Result<i64, ShareSyncError> {
+        let target_label = match account_uid {
+            Some(uid) => format!("{}@{}", target.as_str(), uid),
+            None => target.as_str().to_string(),
+        };
         let conn = self.conn.lock().unwrap();
         let row_id: i64 = conn.query_row(
             "INSERT INTO share_sync_run_items
@@ -894,7 +937,7 @@ impl ShareSyncPersistence {
                  reason = COALESCE(excluded.reason, share_sync_run_items.reason)
              RETURNING id",
             params![
-                run_id, path, action.as_str(), target.as_str(),
+                run_id, path, action.as_str(), target_label,
                 transfer_task_id, download_task_id,
                 status.as_str(), versioned_old_path, reason
             ],
@@ -971,6 +1014,100 @@ impl ShareSyncPersistence {
         Ok(())
     }
 
+    /// 通知用：取某 run 的前 `limit` 个路径（按写入顺序、多目标去重）与去重后的总数。
+    /// `failed = false` 取已落地的新增/更新（`completed` 的 added / modified），
+    /// `failed = true` 取失败项。两条带 LIMIT 的查询，走 run_id 索引。
+    pub fn run_item_paths_for_notification(
+        &self,
+        run_id: &str,
+        failed: bool,
+        limit: usize,
+    ) -> Result<(Vec<String>, usize), ShareSyncError> {
+        let cond = if failed {
+            "status = 'failed'"
+        } else {
+            "status = 'completed' AND action IN ('added', 'modified')"
+        };
+        let conn = self.conn.lock().unwrap();
+        let total: i64 = conn.query_row(
+            &format!(
+                "SELECT COUNT(DISTINCT path) FROM share_sync_run_items WHERE run_id = ?1 AND {cond}"
+            ),
+            params![run_id],
+            |r| r.get(0),
+        )?;
+        let mut paths = Vec::new();
+        if limit > 0 && total > 0 {
+            let mut stmt = conn.prepare(&format!(
+                "SELECT path FROM share_sync_run_items WHERE run_id = ?1 AND {cond}
+                 GROUP BY path ORDER BY MIN(id) LIMIT ?2"
+            ))?;
+            let rows = stmt.query_map(params![run_id, limit as i64], |r| r.get::<_, String>(0))?;
+            for r in rows {
+                paths.push(r?);
+            }
+        }
+        Ok((paths, total.max(0) as usize))
+    }
+
+    /// 记录本轮被排除规则剔除的条目（`action = status = excluded`，`reason` 为命中的规则），
+    /// 并把总数 / 是否截断写到 run 上。单事务批量写入。
+    ///
+    /// - 只写前 `cap` 条，超出部分只计数（`excluded_truncated = 1`）；
+    /// - `target` 固定为 [`EXCLUDED_TARGET`]：被排除的条目没有执行目标，独立的 target
+    ///   也保证不会与同一路径的真实动作（如删除缺失）共用唯一键而互相覆盖；
+    /// - 重复调用幂等（`INSERT OR IGNORE`）；
+    /// - 同一订阅只保留最近 [`EXCLUDED_DETAIL_RUNS_KEPT`] 次运行的排除明细。
+    pub fn record_excluded_items(
+        &self,
+        run_id: &str,
+        entries: &[crate::share_sync::snapshot::ExcludedEntry],
+        cap: usize,
+    ) -> Result<usize, ShareSyncError> {
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction()?;
+        let mut written = 0usize;
+        {
+            let mut stmt = tx.prepare(
+                "INSERT OR IGNORE INTO share_sync_run_items
+                 (run_id, path, action, target, status, reason)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            )?;
+            for e in entries.iter().take(cap) {
+                written += stmt.execute(params![
+                    run_id,
+                    e.path,
+                    SyncAction::Excluded.as_str(),
+                    EXCLUDED_TARGET,
+                    RunItemStatus::Excluded.as_str(),
+                    e.reason
+                ])?;
+            }
+        }
+        tx.execute(
+            "UPDATE share_sync_runs SET excluded_count = ?1, excluded_truncated = ?2 WHERE id = ?3",
+            params![entries.len() as i64, (entries.len() > cap) as i64, run_id],
+        )?;
+        // 每轮轮询都会记一遍排除明细：同一订阅只保留最近 EXCLUDED_DETAIL_RUNS_KEPT 次运行的
+        // 明细，更早的删掉（run 上的 excluded_count 保留），避免库随轮询无限增长。
+        tx.execute(
+            "DELETE FROM share_sync_run_items
+             WHERE status = ?1 AND run_id IN (
+                 SELECT id FROM share_sync_runs
+                 WHERE subscription_id = (SELECT subscription_id FROM share_sync_runs WHERE id = ?2)
+                 ORDER BY started_at DESC, id DESC
+                 LIMIT -1 OFFSET ?3
+             )",
+            params![
+                RunItemStatus::Excluded.as_str(),
+                run_id,
+                EXCLUDED_DETAIL_RUNS_KEPT as i64
+            ],
+        )?;
+        tx.commit()?;
+        Ok(written)
+    }
+
     /// 列出某订阅的运行历史（分页）
     pub fn list_runs(
         &self,
@@ -985,7 +1122,7 @@ impl ShareSyncPersistence {
             "SELECT id, started_at, finished_at, status,
                     total_count, added_count, modified_count, removed_count,
                     unchanged_count, failed_count, skipped_count, overwritten_count, error,
-                    phase
+                    phase, excluded_count, excluded_truncated
              FROM share_sync_runs
              WHERE subscription_id = ?1
              ORDER BY started_at DESC
@@ -1007,6 +1144,8 @@ impl ShareSyncPersistence {
                 overwritten_count: row.get::<_, i64>(11)? as usize,
                 error: row.get(12)?,
                 phase: row.get(13)?,
+                excluded_count: row.get::<_, i64>(14)?.max(0) as usize,
+                excluded_truncated: row.get::<_, i64>(15)? != 0,
             })
         })?;
         let mut out = Vec::new();
@@ -1024,7 +1163,7 @@ impl ShareSyncPersistence {
                 "SELECT id, started_at, finished_at, status,
                         total_count, added_count, modified_count, removed_count,
                         unchanged_count, failed_count, skipped_count, overwritten_count, error,
-                        phase
+                        phase, excluded_count, excluded_truncated
                  FROM share_sync_runs WHERE id = ?1",
                 params![run_id],
                 |row| {
@@ -1043,6 +1182,8 @@ impl ShareSyncPersistence {
                         overwritten_count: row.get::<_, i64>(11)? as usize,
                         error: row.get(12)?,
                         phase: row.get(13)?,
+                        excluded_count: row.get::<_, i64>(14)?.max(0) as usize,
+                        excluded_truncated: row.get::<_, i64>(15)? != 0,
                     })
                 },
             )
@@ -1079,10 +1220,20 @@ impl ShareSyncPersistence {
     }
 
     pub fn count_run_items(&self, run_id: &str) -> Result<usize, ShareSyncError> {
+        self.count_run_items_filtered(run_id, &RunItemFilter::default())
+    }
+
+    /// 按筛选条件统计 run_items 数量（分页 total 用，与 [`Self::list_run_items_page_filtered`] 同一条件）。
+    pub fn count_run_items_filtered(
+        &self,
+        run_id: &str,
+        filter: &RunItemFilter,
+    ) -> Result<usize, ShareSyncError> {
+        let (where_sql, mut values) = filter.where_clause(run_id);
         let conn = self.conn.lock().unwrap();
         let total: i64 = conn.query_row(
-            "SELECT COUNT(*) FROM share_sync_run_items WHERE run_id = ?1",
-            params![run_id],
+            &format!("SELECT COUNT(*) FROM share_sync_run_items WHERE {where_sql}"),
+            rusqlite::params_from_iter(values.drain(..)),
             |row| row.get(0),
         )?;
         Ok(total.max(0) as usize)
@@ -1095,20 +1246,33 @@ impl ShareSyncPersistence {
         page: usize,
         page_size: usize,
     ) -> Result<Vec<RunItemRecord>, ShareSyncError> {
-        let conn = self.conn.lock().unwrap();
+        self.list_run_items_page_filtered(run_id, &RunItemFilter::default(), page, page_size)
+    }
+
+    /// 按筛选条件分页列出 run_items（服务端筛选：几千条明细里直接定位失败项，不用逐页翻）。
+    ///
+    /// 被排除条目（扫描阶段先写入）排在真实动作之后，不把实际执行的明细挤到后面几页。
+    pub fn list_run_items_page_filtered(
+        &self,
+        run_id: &str,
+        filter: &RunItemFilter,
+        page: usize,
+        page_size: usize,
+    ) -> Result<Vec<RunItemRecord>, ShareSyncError> {
+        let (where_sql, mut values) = filter.where_clause(run_id);
         let offset = (page.saturating_sub(1) * page_size) as i64;
-        let mut stmt = conn.prepare(
+        values.push(rusqlite::types::Value::Integer(page_size as i64));
+        values.push(rusqlite::types::Value::Integer(offset));
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(&format!(
             "SELECT id, path, action, target, transfer_task_id, download_task_id,
                     status, versioned_old_path, error, reason
              FROM share_sync_run_items
-             WHERE run_id = ?1
-             ORDER BY id ASC
-             LIMIT ?2 OFFSET ?3",
-        )?;
-        let rows = stmt.query_map(
-            params![run_id, page_size as i64, offset],
-            Self::map_run_item_row,
-        )?;
+             WHERE {where_sql}
+             ORDER BY (status = 'excluded') ASC, id ASC
+             LIMIT ? OFFSET ?"
+        ))?;
+        let rows = stmt.query_map(rusqlite::params_from_iter(values), Self::map_run_item_row)?;
         let mut out = Vec::new();
         for r in rows {
             out.push(r?);
@@ -1116,11 +1280,122 @@ impl ShareSyncPersistence {
         Ok(out)
     }
 
+    /// 整个 run 的 run_items 按状态 / 动作分组计数（不受筛选影响），给筛选控件显示各选项数量。
+    pub fn run_item_facets(&self, run_id: &str) -> Result<RunItemFacets, ShareSyncError> {
+        let conn = self.conn.lock().unwrap();
+        let mut facets = RunItemFacets::default();
+        for (column, out) in [
+            ("status", &mut facets.status_counts),
+            ("action", &mut facets.action_counts),
+        ] {
+            let mut stmt = conn.prepare(&format!(
+                "SELECT {column}, COUNT(*) FROM share_sync_run_items
+                 WHERE run_id = ?1 GROUP BY {column}"
+            ))?;
+            let rows = stmt.query_map(params![run_id], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))
+            })?;
+            for r in rows {
+                let (key, n) = r?;
+                out.insert(key, n.max(0) as usize);
+            }
+        }
+        Ok(facets)
+    }
+
     /// 列出 run 的所有 run_items。保留给内部测试和少量小数据调用；用户界面应走分页接口。
     pub fn list_run_items(&self, run_id: &str) -> Result<Vec<RunItemRecord>, ShareSyncError> {
         let total = self.count_run_items(run_id)?;
         self.list_run_items_page(run_id, 1, total.max(1))
     }
+}
+
+/// 运行详情「文件动作」列表的筛选条件。字段为 `None` 表示不按该维度筛选。
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct RunItemFilter {
+    /// 精确匹配 `status`（`failed` / `completed` / `skipped` / `excluded` / …）；
+    /// 另有分组值 [`RUN_ITEM_STATUS_IN_PROGRESS`] = 等待 / 转存中 / 下载中 / 删除中
+    pub status: Option<String>,
+    /// 精确匹配 `action`（`added` / `modified` / `removed` / `skipped` / `excluded`）
+    pub action: Option<String>,
+    /// 路径包含该关键字（按字面匹配，`%` / `_` 不作通配符；ASCII 不区分大小写）
+    pub keyword: Option<String>,
+}
+
+/// 状态筛选的分组值：所有未到终态的 item
+pub const RUN_ITEM_STATUS_IN_PROGRESS: &str = "in_progress";
+
+/// 被排除条目的 run_item `target`（没有执行目标）
+pub const EXCLUDED_TARGET: &str = "none";
+
+/// 单轮最多逐条记录的被排除条目数；超出只计数，run 上标 `excluded_truncated`
+pub const EXCLUDED_ITEMS_CAP: usize = 500;
+
+/// 每个订阅保留排除明细的最近运行数；更早的运行只保留 `excluded_count`
+pub const EXCLUDED_DETAIL_RUNS_KEPT: usize = 20;
+
+impl RunItemFilter {
+    /// 由 API 查询参数构造：空串 / `all` 视为不筛选，关键字去掉首尾空白
+    pub fn from_query(status: Option<&str>, action: Option<&str>, keyword: Option<&str>) -> Self {
+        fn norm(v: Option<&str>) -> Option<String> {
+            v.map(str::trim)
+                .filter(|v| !v.is_empty() && *v != "all")
+                .map(str::to_string)
+        }
+        Self {
+            status: norm(status),
+            action: norm(action),
+            keyword: keyword
+                .map(str::trim)
+                .filter(|v| !v.is_empty())
+                .map(str::to_string),
+        }
+    }
+
+    /// 生成 `WHERE` 子句（不含 `WHERE` 关键字）与按顺序绑定的参数
+    fn where_clause(&self, run_id: &str) -> (String, Vec<rusqlite::types::Value>) {
+        use rusqlite::types::Value;
+        let mut sql = String::from("run_id = ?");
+        let mut values = vec![Value::Text(run_id.to_string())];
+        match self.status.as_deref() {
+            Some(RUN_ITEM_STATUS_IN_PROGRESS) => {
+                sql.push_str(" AND status IN (?, ?, ?, ?)");
+                for st in [
+                    RunItemStatus::Pending,
+                    RunItemStatus::Transferring,
+                    RunItemStatus::Downloading,
+                    RunItemStatus::Deleting,
+                ] {
+                    values.push(Value::Text(st.as_str().to_string()));
+                }
+            }
+            Some(st) => {
+                sql.push_str(" AND status = ?");
+                values.push(Value::Text(st.to_string()));
+            }
+            None => {}
+        }
+        if let Some(action) = &self.action {
+            sql.push_str(" AND action = ?");
+            values.push(Value::Text(action.clone()));
+        }
+        if let Some(kw) = &self.keyword {
+            let escaped = kw
+                .replace('\\', "\\\\")
+                .replace('%', "\\%")
+                .replace('_', "\\_");
+            sql.push_str(" AND path LIKE ? ESCAPE '\\'");
+            values.push(Value::Text(format!("%{escaped}%")));
+        }
+        (sql, values)
+    }
+}
+
+/// 整个 run 的 run_items 分组计数
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct RunItemFacets {
+    pub status_counts: std::collections::BTreeMap<String, usize>,
+    pub action_counts: std::collections::BTreeMap<String, usize>,
 }
 
 /// 一次运行的摘要
@@ -1146,6 +1421,12 @@ pub struct RunRecord {
     /// WS 断线重连后就没了，只靠它的话用户又会退回到裸的「运行中」。
     #[serde(default)]
     pub phase: Option<String>,
+    /// 被排除规则剔除的条目数（每条分支只计最上层；老 run 为 0）
+    #[serde(default)]
+    pub excluded_count: usize,
+    /// 被排除条目超过单轮记录上限，明细只记了前若干条
+    #[serde(default)]
+    pub excluded_truncated: bool,
 }
 
 /// run 阶段常量。字符串直接进 DB 与 API，改动需同步前端 `describeRunStatus`。
@@ -1204,6 +1485,7 @@ mod tests {
                 remote_path: "/x".into(),
                 save_fs_id: 0,
                 conflict_strategy: None,
+                account_uid: None,
             })],
         );
         s.password = Some("1234".into());
@@ -1490,7 +1772,7 @@ mod tests {
                 params![s.id],
                 |r| r.get(0),
             )
-                .unwrap()
+            .unwrap()
         };
         assert_eq!(total, 1, "候选未被清理会在库里累积");
     }
@@ -1539,7 +1821,7 @@ mod tests {
             None,
             None,
         )
-            .unwrap();
+        .unwrap();
 
         mgr.delete_subscription(&s.id).unwrap();
         assert!(mgr.latest_snapshot(&s.id).unwrap().is_none());
@@ -1563,7 +1845,7 @@ mod tests {
             None,
             None,
         )
-            .unwrap();
+        .unwrap();
         mgr.finish_run(
             "run-1",
             1100,
@@ -1580,7 +1862,7 @@ mod tests {
             },
             None,
         )
-            .unwrap();
+        .unwrap();
 
         let rec = mgr.get_run("run-1").unwrap().unwrap();
         assert_eq!(rec.status, "completed_with_errors");
@@ -1623,7 +1905,7 @@ mod tests {
             &DiffSummary::default(),
             None,
         )
-            .unwrap();
+        .unwrap();
         assert!(
             mgr.get_run("run-p").unwrap().unwrap().phase.is_none(),
             "run 结束后 phase 必须置空"
@@ -1665,7 +1947,7 @@ mod tests {
                 None,
                 None,
             )
-                .unwrap();
+            .unwrap();
         }
 
         assert_eq!(mgr.count_run_items("run-page").unwrap(), 125);
@@ -1678,6 +1960,301 @@ mod tests {
         assert_eq!(second.len(), 25);
         assert_eq!(second[0].path, "/file-100.bin");
         assert_eq!(second[24].path, "/file-124.bin");
+    }
+
+    #[test]
+    fn test_run_item_paths_for_notification() {
+        let (_dir, mgr) = fresh();
+        let s = sub("a");
+        mgr.upsert_subscription(&s).unwrap();
+        mgr.start_run("run-n", &s.id, 1000).unwrap();
+        let add = |path: &str, action: SyncAction, target: TargetKind, status: RunItemStatus| {
+            mgr.add_run_item(
+                "run-n", path, action, target, None, None, status, None, None,
+            )
+            .unwrap();
+        };
+        add(
+            "/b.mp4",
+            SyncAction::Added,
+            TargetKind::Netdisk,
+            RunItemStatus::Completed,
+        );
+        // 同一路径多目标只算一次
+        add(
+            "/b.mp4",
+            SyncAction::Added,
+            TargetKind::Local,
+            RunItemStatus::Completed,
+        );
+        add(
+            "/a.mp4",
+            SyncAction::Modified,
+            TargetKind::Netdisk,
+            RunItemStatus::Completed,
+        );
+        add(
+            "/c.mp4",
+            SyncAction::Added,
+            TargetKind::Netdisk,
+            RunItemStatus::Completed,
+        );
+        add(
+            "/gone.mp4",
+            SyncAction::Removed,
+            TargetKind::Netdisk,
+            RunItemStatus::Completed,
+        );
+        add(
+            "/skip.mp4",
+            SyncAction::Added,
+            TargetKind::Netdisk,
+            RunItemStatus::Skipped,
+        );
+        add(
+            "/bad.mp4",
+            SyncAction::Added,
+            TargetKind::Netdisk,
+            RunItemStatus::Failed,
+        );
+
+        let (paths, total) = mgr
+            .run_item_paths_for_notification("run-n", false, 2)
+            .unwrap();
+        assert_eq!(paths, vec!["/b.mp4", "/a.mp4"], "按写入顺序");
+        assert_eq!(total, 3);
+        let (paths, total) = mgr
+            .run_item_paths_for_notification("run-n", true, 5)
+            .unwrap();
+        assert_eq!((paths, total), (vec!["/bad.mp4".to_string()], 1));
+        // limit 0 只计数
+        let (paths, total) = mgr
+            .run_item_paths_for_notification("run-n", true, 0)
+            .unwrap();
+        assert_eq!((paths.len(), total), (0, 1));
+    }
+
+    #[test]
+    fn test_record_excluded_items_caps_and_summarizes() {
+        use crate::share_sync::snapshot::ExcludedEntry;
+        let (_dir, mgr) = fresh();
+        let s = sub("a");
+        mgr.upsert_subscription(&s).unwrap();
+        mgr.start_run("run-x", &s.id, 1000).unwrap();
+        // 同一路径的真实动作（如删除缺失）与排除记录互不覆盖
+        mgr.add_run_item(
+            "run-x",
+            "/e/0.txt",
+            SyncAction::Removed,
+            TargetKind::Netdisk,
+            None,
+            None,
+            RunItemStatus::Completed,
+            None,
+            None,
+        )
+        .unwrap();
+        let entries: Vec<ExcludedEntry> = (0..5)
+            .map(|i| ExcludedEntry {
+                path: format!("/e/{i}.txt"),
+                is_dir: false,
+                reason: "excluded:glob:*.txt".into(),
+            })
+            .collect();
+        assert_eq!(mgr.record_excluded_items("run-x", &entries, 3).unwrap(), 3);
+        // 幂等
+        assert_eq!(mgr.record_excluded_items("run-x", &entries, 3).unwrap(), 0);
+        let run = mgr.get_run("run-x").unwrap().unwrap();
+        assert_eq!((run.excluded_count, run.excluded_truncated), (5, true));
+
+        let excluded = RunItemFilter::from_query(Some("excluded"), None, None);
+        let items = mgr
+            .list_run_items_page_filtered("run-x", &excluded, 1, 50)
+            .unwrap();
+        assert_eq!(items.len(), 3);
+        assert!(items.iter().all(|i| i.action == "excluded"
+            && i.target == EXCLUDED_TARGET
+            && i.reason.as_deref() == Some("excluded:glob:*.txt")));
+        let removed = mgr.list_run_items("run-x").unwrap();
+        assert!(removed
+            .iter()
+            .any(|i| i.path == "/e/0.txt" && i.action == "removed"));
+        // 排除记录先写入，但「全部」列表里排在真实动作之后
+        mgr.add_run_item(
+            "run-x",
+            "/later.mp4",
+            SyncAction::Added,
+            TargetKind::Netdisk,
+            None,
+            None,
+            RunItemStatus::Completed,
+            None,
+            None,
+        )
+        .unwrap();
+        let all = mgr.list_run_items_page("run-x", 1, 50).unwrap();
+        let actions: Vec<&str> = all.iter().map(|i| i.action.as_str()).collect();
+        assert_eq!(
+            actions,
+            vec!["removed", "added", "excluded", "excluded", "excluded"]
+        );
+        let facets = mgr.run_item_facets("run-x").unwrap();
+        assert_eq!(facets.status_counts.get("excluded"), Some(&3));
+        assert_eq!(facets.action_counts.get("excluded"), Some(&3));
+
+        // 未截断
+        mgr.start_run("run-y", &s.id, 1001).unwrap();
+        mgr.record_excluded_items("run-y", &entries[..2], 3)
+            .unwrap();
+        let run = mgr.get_run("run-y").unwrap().unwrap();
+        assert_eq!((run.excluded_count, run.excluded_truncated), (2, false));
+        // 老 run 未记录：默认 0 / false
+        mgr.start_run("run-z", &s.id, 1002).unwrap();
+        let run = mgr.get_run("run-z").unwrap().unwrap();
+        assert_eq!((run.excluded_count, run.excluded_truncated), (0, false));
+    }
+
+    #[test]
+    fn test_excluded_details_kept_for_recent_runs_only() {
+        use crate::share_sync::snapshot::ExcludedEntry;
+        let (_dir, mgr) = fresh();
+        let s = sub("a");
+        let other = sub("b");
+        mgr.upsert_subscription(&s).unwrap();
+        mgr.upsert_subscription(&other).unwrap();
+        let entries = vec![ExcludedEntry {
+            path: "/x.tmp".into(),
+            is_dir: false,
+            reason: "excluded:glob:*.tmp".into(),
+        }];
+        mgr.start_run("other-0", &other.id, 1).unwrap();
+        mgr.record_excluded_items("other-0", &entries, 10).unwrap();
+        let total = EXCLUDED_DETAIL_RUNS_KEPT + 2;
+        for i in 0..total {
+            let rid = format!("run-{i}");
+            mgr.start_run(&rid, &s.id, 1000 + i as i64).unwrap();
+            mgr.record_excluded_items(&rid, &entries, 10).unwrap();
+        }
+        let excluded = RunItemFilter::from_query(Some("excluded"), None, None);
+        let count = |rid: &str| {
+            mgr.list_run_items_page_filtered(rid, &excluded, 1, 50)
+                .unwrap()
+                .len()
+        };
+        // 最早的两次运行明细被清理，计数仍在
+        assert_eq!((count("run-0"), count("run-1")), (0, 0));
+        assert_eq!(mgr.get_run("run-0").unwrap().unwrap().excluded_count, 1);
+        assert_eq!(count("run-2"), 1);
+        assert_eq!(count(&format!("run-{}", total - 1)), 1);
+        // 其它订阅不受影响
+        assert_eq!(count("other-0"), 1);
+    }
+
+    #[test]
+    fn test_run_items_filter_counts_and_pages() {
+        let (_dir, mgr) = fresh();
+        let s = sub("a");
+        mgr.upsert_subscription(&s).unwrap();
+        mgr.start_run("run-f", &s.id, 1000).unwrap();
+        // 150 条：每 10 条 1 条失败(15)；余下按动作/状态分布
+        for i in 0..150 {
+            let (action, status) = if i % 10 == 0 {
+                (SyncAction::Added, RunItemStatus::Failed)
+            } else if i % 3 == 0 {
+                (SyncAction::Modified, RunItemStatus::Completed)
+            } else if i % 7 == 0 {
+                (SyncAction::Skipped, RunItemStatus::Skipped)
+            } else {
+                (SyncAction::Added, RunItemStatus::Downloading)
+            };
+            let name = if i == 42 {
+                "/dir/100%_done.bin".to_string()
+            } else {
+                format!("/dir/File-{i:03}.bin")
+            };
+            mgr.add_run_item(
+                "run-f",
+                &name,
+                action,
+                TargetKind::Local,
+                None,
+                None,
+                status,
+                None,
+                None,
+            )
+            .unwrap();
+        }
+        let all = mgr.list_run_items("run-f").unwrap();
+        let expect = |pred: &dyn Fn(&RunItemRecord) -> bool| all.iter().filter(|i| pred(i)).count();
+
+        // 不筛选：与老接口一致
+        let none = RunItemFilter::default();
+        assert_eq!(mgr.count_run_items_filtered("run-f", &none).unwrap(), 150);
+
+        // 只看失败：total 是全部失败数，且跨页无遗漏、顺序稳定
+        let failed = RunItemFilter::from_query(Some("failed"), None, None);
+        assert_eq!(mgr.count_run_items_filtered("run-f", &failed).unwrap(), 15);
+        let p1 = mgr
+            .list_run_items_page_filtered("run-f", &failed, 1, 10)
+            .unwrap();
+        let p2 = mgr
+            .list_run_items_page_filtered("run-f", &failed, 2, 10)
+            .unwrap();
+        assert_eq!((p1.len(), p2.len()), (10, 5));
+        assert!(p1.iter().chain(p2.iter()).all(|i| i.status == "failed"));
+        assert_eq!(p1[0].path, "/dir/File-000.bin");
+        assert_eq!(p2[4].path, "/dir/File-140.bin");
+
+        // 动作 + 状态组合
+        let modified = RunItemFilter::from_query(Some("completed"), Some("modified"), None);
+        assert_eq!(
+            mgr.count_run_items_filtered("run-f", &modified).unwrap(),
+            expect(&|i| i.status == "completed" && i.action == "modified")
+        );
+
+        // 进行中分组
+        let running = RunItemFilter::from_query(Some(RUN_ITEM_STATUS_IN_PROGRESS), None, None);
+        assert_eq!(
+            mgr.count_run_items_filtered("run-f", &running).unwrap(),
+            expect(&|i| i.status == "downloading")
+        );
+
+        // 关键字：大小写不敏感；% 和 _ 按字面匹配
+        let kw = RunItemFilter::from_query(None, None, Some(" file-01 "));
+        assert_eq!(mgr.count_run_items_filtered("run-f", &kw).unwrap(), 10);
+        let pct = RunItemFilter::from_query(None, None, Some("100%_"));
+        let hits = mgr
+            .list_run_items_page_filtered("run-f", &pct, 1, 50)
+            .unwrap();
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].path, "/dir/100%_done.bin");
+        let underscore = RunItemFilter::from_query(None, None, Some("_"));
+        assert_eq!(
+            mgr.count_run_items_filtered("run-f", &underscore).unwrap(),
+            1
+        );
+
+        // all / 空串 视为不筛选
+        assert_eq!(
+            RunItemFilter::from_query(Some("all"), Some(""), Some("  ")),
+            none
+        );
+
+        // 分组计数覆盖整个 run
+        let facets = mgr.run_item_facets("run-f").unwrap();
+        assert_eq!(facets.status_counts.get("failed"), Some(&15));
+        assert_eq!(facets.status_counts.values().sum::<usize>(), 150);
+        assert_eq!(facets.action_counts.values().sum::<usize>(), 150);
+        assert_eq!(
+            facets.action_counts.get("modified").copied().unwrap_or(0),
+            expect(&|i| i.action == "modified")
+        );
+        // 别的 run 不串
+        assert_eq!(
+            mgr.run_item_facets("run-none").unwrap(),
+            RunItemFacets::default()
+        );
     }
 
     #[test]
@@ -1771,7 +2348,7 @@ mod tests {
             Some("/old.bak"),
             Some("first_reason"),
         )
-            .unwrap();
+        .unwrap();
         // 第二次传 None 给 transfer_task_id / download_task_id / versioned_old_path / reason
         mgr.add_run_item(
             "run-c",
@@ -1784,7 +2361,7 @@ mod tests {
             None,
             None,
         )
-            .unwrap();
+        .unwrap();
         let items = mgr.list_run_items("run-c").unwrap();
         assert_eq!(items.len(), 1);
         // status / action 是 NOT NULL 用 excluded 覆盖
@@ -1842,6 +2419,39 @@ mod tests {
         assert_eq!(local.status, "transferring");
     }
 
+    #[test]
+    fn test_add_run_item_for_account_keeps_legs_separate() {
+        // 跨账号「多账号归集」：同一文件在两个账号上都转存，各自一条 row，互不覆盖
+        let (_dir, mgr) = fresh();
+        let s = sub("a");
+        mgr.upsert_subscription(&s).unwrap();
+        mgr.start_run("run-x", &s.id, 1000).unwrap();
+        for (uid, status) in [
+            (None, RunItemStatus::Completed),
+            (Some(2), RunItemStatus::Failed),
+        ] {
+            mgr.add_run_item_for_account(
+                "run-x",
+                "/movie.mkv",
+                SyncAction::Added,
+                TargetKind::Netdisk,
+                uid,
+                None,
+                None,
+                status,
+                None,
+                None,
+            )
+            .unwrap();
+        }
+        let items = mgr.list_run_items("run-x").unwrap();
+        assert_eq!(items.len(), 2);
+        let owner = items.iter().find(|i| i.target == "netdisk").unwrap();
+        let other = items.iter().find(|i| i.target == "netdisk@2").unwrap();
+        assert_eq!(owner.status, "completed");
+        assert_eq!(other.status, "failed");
+    }
+
     /// v2: mark_stale_runs_failed — 把 status='running' 且 started_at 超阈值的 run
     /// 修复为 Failed, 返回收编列表;运行中且 started_at 在阈值内的 run 不动
     #[test]
@@ -1863,7 +2473,7 @@ mod tests {
             &DiffSummary::default(),
             None,
         )
-            .unwrap();
+        .unwrap();
 
         let stale = mgr.mark_stale_runs_failed(120).unwrap();
         let ids: Vec<&str> = stale.iter().map(|r| r.run_id.as_str()).collect();
@@ -1897,7 +2507,7 @@ mod tests {
             &DiffSummary::default(),
             None,
         )
-            .unwrap();
+        .unwrap();
 
         let mut got = mgr.mark_running_runs_interrupted().unwrap();
         let mut ids: Vec<String> = got.drain(..).map(|r| r.run_id).collect();
@@ -1969,7 +2579,7 @@ mod tests {
             &DiffSummary::default(),
             None,
         )
-            .unwrap();
+        .unwrap();
         mgr.start_run("run-failed", &s.id, now - 300).unwrap();
         mgr.finish_run(
             "run-failed",
@@ -1978,7 +2588,7 @@ mod tests {
             &DiffSummary::default(),
             Some("boom"),
         )
-            .unwrap();
+        .unwrap();
         // 还在飞的那条归 mark_running_runs_interrupted 管
         mgr.start_run("run-running", &s.id, now - 10).unwrap();
 
@@ -2085,10 +2695,24 @@ mod tests {
             None,
             None,
         )
-            .unwrap();
+        .unwrap();
         let items = mgr.list_run_items("r1").unwrap();
         assert_eq!(items.len(), 1);
         assert_eq!(items[0].status, "completed");
+        // 老库补上排除统计列：老 run 读出默认值，新写入可用
+        let run = mgr.get_run("r1").unwrap().unwrap();
+        assert_eq!((run.excluded_count, run.excluded_truncated), (0, false));
+        mgr.record_excluded_items(
+            "r1",
+            &[crate::share_sync::snapshot::ExcludedEntry {
+                path: "/x.tmp".into(),
+                is_dir: false,
+                reason: "excluded:glob:*.tmp".into(),
+            }],
+            EXCLUDED_ITEMS_CAP,
+        )
+        .unwrap();
+        assert_eq!(mgr.get_run("r1").unwrap().unwrap().excluded_count, 1);
     }
 
     /// 老库（`share_snapshots` 没有 `run_id` 列）升级后，**已有快照必须继续被当成基线**。

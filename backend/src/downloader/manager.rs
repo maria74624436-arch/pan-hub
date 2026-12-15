@@ -2,15 +2,13 @@ use crate::auth::UserAuth;
 use crate::autobackup::events::BackupTransferNotification;
 use crate::common::{ProxyConfig, RefreshCoordinator};
 use crate::downloader::{
-    calculate_task_max_chunks, ChunkScheduler, DownloadEngine, DownloadTask, TaskScheduleInfo,
-    TaskStatus, FolderDownloadManager, UrlHealthManager,
+    calculate_task_max_chunks, ChunkScheduler, DownloadEngine, DownloadTask, FolderDownloadManager,
+    TaskScheduleInfo, TaskStatus, UrlHealthManager,
 };
-use crate::task_slot_pool::{TaskSlotPool, TaskPriority};
-use crate::persistence::{
-    DownloadRecoveryInfo, PersistenceManager, TaskMetadata,
-};
+use crate::persistence::{DownloadRecoveryInfo, PersistenceManager, TaskMetadata};
 use crate::server::events::{DownloadEvent, ProgressThrottler, TaskEvent};
 use crate::server::websocket::WebSocketManager;
+use crate::task_slot_pool::{TaskPriority, TaskSlotPool};
 use anyhow::{Context, Result};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
@@ -73,6 +71,79 @@ async fn folder_subtask_slot_priority(
         Some(fm) => fm.subtask_slot_priority(folder_id).await,
         None => TaskPriority::SubTask,
     }
+}
+
+/// 删除下载任务时清理本地文件
+///
+/// - 正式文件：仅在任务确认已完成且 `delete_file=true` 时删除。未完成任务从不写
+///   正式路径，该路径上的文件只可能是用户原有文件（覆盖下载场景），绝不删除；
+///   状态未知（进行中任务的元数据不带 status）按未完成处理。
+///   例外是加密下载的中间文件 `<uuid>.<加密扩展名>`：收尾时由本任务 rename 到正式路径、
+///   解密提交前留在那里。仅当调用方确认它是本任务产物（见 [`owns_encrypted_intermediate`]）
+///   时才一并清理——只看文件名会误删用户原有的同名文件。
+/// - 临时文件：删本任务专属的 `<目标>.<任务标识>.downloading`。旧版本
+///   `<目标>.downloading` 可能是原文件改名而来，只有任务带断点进度（恢复时会接管
+///   它续传，见 `prepare_download_output_path`）才视为本任务数据清理，否则不动。
+///
+/// 正式文件删除失败时仍继续清理临时文件，最后再返回该错误；调用方不得因此跳过
+/// 持久化清理与删除事件。
+async fn cleanup_deleted_task_files(
+    task_id: &str,
+    local_path: &std::path::Path,
+    status_completed: Option<bool>,
+    has_resume_progress: bool,
+    delete_file: bool,
+    owns_encrypted_intermediate: bool,
+) -> Result<()> {
+    let completed = status_completed == Some(true);
+    let encrypted_intermediate = !completed
+        && owns_encrypted_intermediate
+        && local_path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(crate::encryption::EncryptionService::is_encrypted_filename);
+
+    let mut final_result = Ok(());
+    if ((completed && delete_file) || encrypted_intermediate) && local_path.exists() {
+        match tokio::fs::remove_file(local_path).await {
+            Ok(()) => info!("已删除本地文件: {:?}", local_path),
+            Err(e) => {
+                final_result = Err(anyhow::Error::new(e)
+                    .context(format!("删除本地文件失败: {}", local_path.display())));
+            }
+        }
+    }
+
+    let mut temp_paths = vec![crate::downloader::engine::build_download_temp_path(
+        local_path, task_id,
+    )];
+    if !completed && has_resume_progress {
+        temp_paths.push(crate::downloader::engine::build_legacy_download_temp_path(
+            local_path,
+        ));
+    }
+    for temp_path in temp_paths {
+        if temp_path.exists() {
+            if let Err(e) = tokio::fs::remove_file(&temp_path).await {
+                warn!("清理下载临时文件失败: {:?} - {}", temp_path, e);
+            } else {
+                info!("已清理下载临时文件: {:?}", temp_path);
+            }
+        }
+    }
+    final_result
+}
+
+/// 正式路径上的加密中间文件是否确为本任务产物：收尾协程先 rename 再进入 Decrypting，
+/// 所以 Decrypting 或已收尾（含解密失败、解密中被暂停）都说明文件是本任务放上去的
+fn owns_encrypted_intermediate(task: &DownloadTask) -> bool {
+    task.is_encrypted && (task.status == TaskStatus::Decrypting || task.output_finalized)
+}
+
+/// 删除任务时的"已完成"判定：解密已原子提交（正式路径已换成解密产物）也算完成，
+/// 否则恰在此刻删除任务会把解密出的文件当作他人文件留下
+fn task_output_completed(task: &DownloadTask) -> bool {
+    task.status == TaskStatus::Completed || task.decrypt_committed
 }
 
 /// 🔥 自动退回队列请求（scheduler → manager 消息）
@@ -155,7 +226,8 @@ pub struct DownloadManager {
     /// 🔥 文件夹进度通知发送器（由子任务进度变化触发）
     folder_progress_tx: Arc<RwLock<Option<tokio::sync::mpsc::UnboundedSender<String>>>>,
     /// 🔥 备份任务统一通知发送器（进度、状态、完成、失败等）
-    backup_notification_tx: Arc<RwLock<Option<tokio::sync::mpsc::UnboundedSender<BackupTransferNotification>>>>,
+    backup_notification_tx:
+        Arc<RwLock<Option<tokio::sync::mpsc::UnboundedSender<BackupTransferNotification>>>>,
     /// 🔥 任务位池管理器
     task_slot_pool: Arc<TaskSlotPool>,
     /// 🔥 文件夹下载管理器引用（可选，用于回收借调槽位）
@@ -206,12 +278,7 @@ impl DownloadManager {
         let uid = Uid::new(user_auth.uid);
         let vip = VipType::from_raw(user_auth.vip_type);
         budget_scheduler
-            .add_account(
-                uid,
-                vip,
-                RequestedSource::Auto,
-                RequestedSource::Auto,
-            )
+            .add_account(uid, vip, RequestedSource::Auto, RequestedSource::Auto)
             .await;
 
         let decrypt_semaphore = std::sync::Arc::new(tokio::sync::Semaphore::new(
@@ -285,7 +352,11 @@ impl DownloadManager {
             user_auth.uid, download_dir, max_global_threads, max_concurrent_tasks
         );
 
-        let engine = Arc::new(DownloadEngine::new_with_proxy(user_auth.clone(), proxy_config, fallback_mgr));
+        let engine = Arc::new(DownloadEngine::new_with_proxy(
+            user_auth.clone(),
+            proxy_config,
+            fallback_mgr,
+        ));
 
         // 🔥 auto_requeue channel
         let (requeue_tx, requeue_rx) = mpsc::unbounded_channel();
@@ -341,7 +412,10 @@ impl DownloadManager {
                     let mut real = 0usize;
                     for task_arc in tasks.values() {
                         let t = task_arc.lock().await;
-                        if matches!(t.status, TaskStatus::Pending | TaskStatus::Downloading | TaskStatus::Decrypting) {
+                        if matches!(
+                            t.status,
+                            TaskStatus::Pending | TaskStatus::Downloading | TaskStatus::Decrypting
+                        ) {
                             real += 1;
                         }
                     }
@@ -452,14 +526,19 @@ impl DownloadManager {
     /// 🔥 设置快照管理器
     ///
     /// 由 AppState 在初始化时调用，注入快照管理器用于查询加密文件映射
-    pub async fn set_snapshot_manager(&self, snapshot_manager: Arc<crate::encryption::snapshot::SnapshotManager>) {
+    pub async fn set_snapshot_manager(
+        &self,
+        snapshot_manager: Arc<crate::encryption::snapshot::SnapshotManager>,
+    ) {
         let mut guard = self.snapshot_manager.write().await;
         *guard = Some(snapshot_manager);
         info!("下载管理器已设置快照管理器");
     }
 
     /// 🔥 获取快照管理器引用
-    pub async fn get_snapshot_manager(&self) -> Option<Arc<crate::encryption::snapshot::SnapshotManager>> {
+    pub async fn get_snapshot_manager(
+        &self,
+    ) -> Option<Arc<crate::encryption::snapshot::SnapshotManager>> {
         let guard = self.snapshot_manager.read().await;
         guard.clone()
     }
@@ -467,14 +546,19 @@ impl DownloadManager {
     /// 🔥 设置加密配置存储
     ///
     /// 由 AppState 在初始化时调用，注入加密配置存储用于根据 key_version 选择正确的解密密钥
-    pub async fn set_encryption_config_store(&self, config_store: Arc<crate::encryption::EncryptionConfigStore>) {
+    pub async fn set_encryption_config_store(
+        &self,
+        config_store: Arc<crate::encryption::EncryptionConfigStore>,
+    ) {
         let mut guard = self.encryption_config_store.write().await;
         *guard = Some(config_store);
         info!("下载管理器已设置加密配置存储");
     }
 
     /// 🔥 获取加密配置存储引用
-    pub async fn get_encryption_config_store(&self) -> Option<Arc<crate::encryption::EncryptionConfigStore>> {
+    pub async fn get_encryption_config_store(
+        &self,
+    ) -> Option<Arc<crate::encryption::EncryptionConfigStore>> {
         let guard = self.encryption_config_store.read().await;
         guard.clone()
     }
@@ -530,8 +614,15 @@ impl DownloadManager {
         let local_path = download_dir.join(&filename);
         drop(download_dir);
 
-        self.create_task_internal(fs_id, remote_path, local_path, total_size, conflict_strategy, None)
-            .await
+        self.create_task_internal(
+            fs_id,
+            remote_path,
+            local_path,
+            total_size,
+            conflict_strategy,
+            None,
+        )
+        .await
     }
 
     /// 🔥 创建下载任务（显式 owner_uid）
@@ -559,7 +650,7 @@ impl DownloadManager {
             conflict_strategy,
             Some(owner_uid),
         )
-            .await
+        .await
     }
 
     /// 创建下载任务（指定下载目录）
@@ -575,8 +666,15 @@ impl DownloadManager {
         conflict_strategy: Option<crate::uploader::conflict::DownloadConflictStrategy>,
     ) -> Result<String> {
         let local_path = target_dir.join(&filename);
-        self.create_task_internal(fs_id, remote_path, local_path, total_size, conflict_strategy, None)
-            .await
+        self.create_task_internal(
+            fs_id,
+            remote_path,
+            local_path,
+            total_size,
+            conflict_strategy,
+            None,
+        )
+        .await
     }
 
     /// 🔥 创建下载任务（指定下载目录 + 显式 owner_uid）
@@ -599,7 +697,7 @@ impl DownloadManager {
             conflict_strategy,
             Some(owner_uid),
         )
-            .await
+        .await
     }
 
     /// 内部方法：创建下载任务
@@ -647,7 +745,7 @@ impl DownloadManager {
 
                     owner_uid: Some(effective_uid.raw()),
                 })
-                    .await;
+                .await;
 
                 return Ok("skipped".to_string());
             }
@@ -672,7 +770,13 @@ impl DownloadManager {
         // 🔥 查询映射表获取原始文件名（用于加密文件显示）
         let original_filename = self.query_original_filename(&filename).await;
 
-        let mut task = DownloadTask::new(fs_id, remote_path.clone(), final_local_path.clone(), total_size, effective_uid);
+        let mut task = DownloadTask::new(
+            fs_id,
+            remote_path.clone(),
+            final_local_path.clone(),
+            total_size,
+            effective_uid,
+        );
 
         // 🔥 设置原始文件名和加密标记
         if let Some(ref orig_name) = original_filename {
@@ -683,7 +787,10 @@ impl DownloadManager {
         let task_id = task.id.clone();
         let group_id = task.group_id.clone();
 
-        info!("创建下载任务: id={}, 文件名={}, 原始文件名={:?}", task_id, filename, original_filename);
+        info!(
+            "创建下载任务: id={}, 文件名={}, 原始文件名={:?}",
+            task_id, filename, original_filename
+        );
 
         let task_arc = Arc::new(Mutex::new(task));
         self.tasks.write().await.insert(task_id.clone(), task_arc);
@@ -730,7 +837,7 @@ impl DownloadManager {
 
             owner_uid: Some(effective_uid.raw()),
         })
-            .await;
+        .await;
 
         Ok(task_id)
     }
@@ -747,7 +854,10 @@ impl DownloadManager {
         if let Some(ref mgr) = *snapshot_manager {
             match mgr.find_by_encrypted_name(encrypted_filename) {
                 Ok(Some(info)) => {
-                    debug!("找到加密文件映射: {} -> {}", encrypted_filename, info.original_name);
+                    debug!(
+                        "找到加密文件映射: {} -> {}",
+                        encrypted_filename, info.original_name
+                    );
                     return Some(info.original_name);
                 }
                 Ok(None) => {
@@ -779,6 +889,10 @@ impl DownloadManager {
         // 检查任务状态
         let is_folder_task = {
             let t = task.lock().await;
+            // 🔥 issue192：删除中的任务不得启动/分配槽位/入队
+            if t.deletion_token.is_cancelled() {
+                anyhow::bail!("任务正在删除");
+            }
             if t.status == TaskStatus::Downloading {
                 anyhow::bail!("任务已在下载中");
             }
@@ -789,7 +903,10 @@ impl DownloadManager {
             t.group_id.is_some()
         };
 
-        info!("请求启动下载任务: {} (文件夹子任务: {})", task_id, is_folder_task);
+        info!(
+            "请求启动下载任务: {} (文件夹子任务: {})",
+            task_id, is_folder_task
+        );
 
         // 🔥 关键修复：文件夹子任务必须"已持有某种槽位"才能启动
         // 两种合法持有形态（任一满足即可）：
@@ -809,11 +926,9 @@ impl DownloadManager {
             if !has_any_slot {
                 // 🔥 文件夹子任务没有任何槽位，不能启动，加入等待队列
                 // 使用优先级方法：文件夹子任务优先级介于普通任务和备份任务之间
-                warn!(
-                    "文件夹子任务 {} 没有槽位，无法启动，加入等待队列",
-                    task_id
-                );
-                self.add_to_waiting_queue_with_task_type(task_id, false, true).await;
+                warn!("文件夹子任务 {} 没有槽位，无法启动，加入等待队列", task_id);
+                self.add_to_waiting_queue_with_task_type(task_id, false, true)
+                    .await;
                 return Ok(());
             }
 
@@ -858,7 +973,10 @@ impl DownloadManager {
                     }
                     // 🔥 backup slot owner=task_id，按 task_id touch
                     self.task_slot_pool.touch_slot(task_id).await;
-                    info!("备份任务 {} 获得任务位: slot_id={}，已刷新槽位时间戳", task_id, slot_id);
+                    info!(
+                        "备份任务 {} 获得任务位: slot_id={}，已刷新槽位时间戳",
+                        task_id, slot_id
+                    );
                 } else {
                     // 🔥 备份任务无可用槽位，加入等待队列末尾（最低优先级）
                     self.add_to_waiting_queue_by_priority(task_id, true).await;
@@ -872,9 +990,10 @@ impl DownloadManager {
                 }
             } else {
                 // 普通任务：使用带优先级的分配方法，可以抢占备份任务
-                let result = self.task_slot_pool.allocate_fixed_slot_with_priority(
-                    task_id, false, TaskPriority::Normal
-                ).await;
+                let result = self
+                    .task_slot_pool
+                    .allocate_fixed_slot_with_priority(task_id, false, TaskPriority::Normal)
+                    .await;
 
                 match result {
                     Some((slot_id, preempted_task_id)) => {
@@ -890,11 +1009,17 @@ impl DownloadManager {
 
                         // 🔥 如果有被抢占的备份任务，需要暂停它并加入等待队列末尾
                         if let Some(preempted_id) = preempted_task_id {
-                            info!("普通任务 {} 抢占了槽位持有者 {}: slot_id={}，已刷新槽位时间戳", task_id, preempted_id, slot_id);
+                            info!(
+                                "普通任务 {} 抢占了槽位持有者 {}: slot_id={}，已刷新槽位时间戳",
+                                task_id, preempted_id, slot_id
+                            );
                             // 被抢占者可能是单文件任务，也可能是文件夹 —— 统一分发
                             self.handle_preempted_slot_owner(&preempted_id).await;
                         } else {
-                            info!("普通任务 {} 获得固定任务位: slot_id={}，已刷新槽位时间戳", task_id, slot_id);
+                            info!(
+                                "普通任务 {} 获得固定任务位: slot_id={}，已刷新槽位时间戳",
+                                task_id, slot_id
+                            );
                         }
                     }
                     None => {
@@ -906,15 +1031,28 @@ impl DownloadManager {
 
                         if let Some(fm) = folder_manager {
                             // 检查是否有借调槽位可回收
-                            if self.task_slot_pool.find_folder_with_borrowed_slots().await.is_some() {
+                            if self
+                                .task_slot_pool
+                                .find_folder_with_borrowed_slots()
+                                .await
+                                .is_some()
+                            {
                                 info!("普通任务 {} 无可用槽位，尝试回收文件夹借调槽位", task_id);
 
                                 // 尝试回收一个借调槽位（按当前 manager 的 owner_uid 过滤）
-                                if let Some(reclaimed_slot_id) = fm.reclaim_borrowed_slot_for_owner(self.owner_uid()).await {
+                                if let Some(reclaimed_slot_id) =
+                                    fm.reclaim_borrowed_slot_for_owner(self.owner_uid()).await
+                                {
                                     // 回收成功，分配槽位给新任务
-                                    if let Some((slot_id, preempted_task_id)) = self.task_slot_pool.allocate_fixed_slot_with_priority(
-                                        task_id, false, TaskPriority::Normal
-                                    ).await {
+                                    if let Some((slot_id, preempted_task_id)) = self
+                                        .task_slot_pool
+                                        .allocate_fixed_slot_with_priority(
+                                            task_id,
+                                            false,
+                                            TaskPriority::Normal,
+                                        )
+                                        .await
+                                    {
                                         {
                                             let mut t = task.lock().await;
                                             t.slot_id = Some(slot_id);
@@ -973,6 +1111,11 @@ impl DownloadManager {
             }
         }
 
+        // 🔥 issue192：分配槽位期间 delete 可能已完成；命中则回收刚分配的槽位，不启动
+        if self.abandon_start_if_deleted(task_id, &task).await {
+            return Ok(());
+        }
+
         // 立即启动任务
         self.start_task_internal(task_id).await
     }
@@ -1005,9 +1148,7 @@ impl DownloadManager {
             if let Some(folder_id) = group_id {
                 let folder_mgr = folder_manager.read().await.clone();
                 if let Some(fm) = folder_mgr {
-                    let released = fm
-                        .release_subtask_borrowed_slot(folder_id, task_id)
-                        .await;
+                    let released = fm.release_subtask_borrowed_slot(folder_id, task_id).await;
                     debug!(
                         "(static) 任务 {} 借调位映射已清除 (slot_id={:?})",
                         task_id, released
@@ -1018,6 +1159,138 @@ impl DownloadManager {
             task_slot_pool.release_fixed_slot(task_id).await;
             debug!("(static) 释放任务 {} 的普通固定槽位 {}", task_id, sid);
         }
+    }
+
+    /// 🔥 issue192：启动/重排路径的删除闸门。
+    ///
+    /// 返回 true 表示任务已进入删除流程（`deletion_token` 已触发），或已不在 tasks 表
+    /// （删除已完成），此时绝不能再启动或重排。
+    /// 删除意图总是在任务被移出 tasks 表之前于任务锁内设置，所以"先查在表、再锁内查
+    /// deletion_token"不会漏判。
+    async fn start_blocked_by_delete_static(
+        tasks: &Arc<RwLock<HashMap<String, Arc<Mutex<DownloadTask>>>>>,
+        task_id: &str,
+        task: &Arc<Mutex<DownloadTask>>,
+    ) -> bool {
+        // 只看 id 是否仍在表：若表项被换成另一个 Arc（当前无此路径），不在这里按 id
+        // 回收资源，以免误伤新表项持有的槽位。
+        let present = tasks.read().await.contains_key(task_id);
+        if !present {
+            return true;
+        }
+        task.lock().await.deletion_token.is_cancelled()
+    }
+
+    /// 🔥 issue192：删除闸门命中后，撤销启动路径为该任务取得的资源。
+    ///
+    /// - 取消并移除该任务的取消令牌：被删除的任务不会再有新一代 token，按 id 移除安全；
+    /// - 按 task_id 归属释放三种槽位（普通/备份固定位、文件夹固定位映射、借调位映射）。
+    ///   全部按 owner 匹配、幂等，与 delete_task 自身的按字段释放重复执行也无副作用；
+    ///   且不依赖 task 字段——任务可能已被移出 tasks 表，字段写入可能根本没落到任务上。
+    async fn abandon_deleted_start_static(
+        task_id: &str,
+        group_id: Option<&str>,
+        cancellation_tokens: &Arc<RwLock<HashMap<String, CancellationToken>>>,
+        task_slot_pool: &Arc<crate::task_slot_pool::TaskSlotPool>,
+        folder_manager: &Arc<RwLock<Option<Arc<crate::downloader::FolderDownloadManager>>>>,
+    ) {
+        if let Some(token) = cancellation_tokens.write().await.remove(task_id) {
+            token.cancel();
+        }
+        task_slot_pool.release_fixed_slot(task_id).await;
+        if let Some(folder_id) = group_id {
+            let folder_mgr = folder_manager.read().await.clone();
+            if let Some(fm) = folder_mgr {
+                fm.release_fixed_slot_from_subtask(folder_id, task_id).await;
+                fm.release_subtask_borrowed_slot(folder_id, task_id).await;
+            }
+        }
+        info!(
+            "删除闸门：回收任务 {} 的取消令牌与按 id 归属的槽位",
+            task_id
+        );
+    }
+
+    /// 🔥 issue192 队列不变量：已删除（不在 tasks 表）或删除中的任务绝不进入 waiting_queue。
+    ///
+    /// 必须在**持有 waiting_queue 写锁**时调用。delete 在把任务移出 tasks 表之后，会在同一把
+    /// 队列写锁下做最终清扫（[`Self::final_delete_sweep`]），因此"锁内判活 + 入队"与
+    /// "移出 + 清扫"严格串行：入队要么发生在清扫之前（被清扫掉），要么发生在移出之后（判活失败）。
+    ///
+    /// 任务锁只用 `try_lock`：不在队列锁内等待任务锁，避免与持任务锁再入队的路径形成锁序反转。
+    /// 拿不到任务锁时按存活处理——若其实正在删除，同样由最终清扫兜底。
+    fn queue_admits_locked(
+        tasks: &HashMap<String, Arc<Mutex<DownloadTask>>>,
+        task_id: &str,
+    ) -> bool {
+        match tasks.get(task_id) {
+            None => false,
+            Some(task) => match task.try_lock() {
+                Ok(t) => !t.deletion_token.is_cancelled(),
+                Err(_) => true,
+            },
+        }
+    }
+
+    /// 🔥 issue192：等待队列消费点"出队后未能启动 → 放回队尾"的唯一入口（受删除保护）。
+    ///
+    /// 返回是否真的放回。已删除/删除中的任务直接丢弃，不会复活为僵尸 id。
+    async fn requeue_back_if_alive_static(
+        waiting_queue: &Arc<RwLock<VecDeque<String>>>,
+        tasks: &Arc<RwLock<HashMap<String, Arc<Mutex<DownloadTask>>>>>,
+        task_id: String,
+    ) -> bool {
+        let mut queue = waiting_queue.write().await;
+        if !Self::queue_admits_locked(&*tasks.read().await, &task_id) {
+            debug!("任务 {} 已删除或正在删除，不放回等待队列", task_id);
+            return false;
+        }
+        queue.push_back(task_id);
+        true
+    }
+
+    /// 🔥 issue192：删除的最终清扫——必须在任务已被移出 tasks 表之后调用。
+    ///
+    /// 与上面的受保护入队、启动路径的分配后闸门配合，保证删除完成后不残留：
+    /// - waiting_queue 中的该 id（在队列写锁内清扫，与 `queue_admits_locked` 串行）；
+    /// - 该任务的取消令牌（删除屏障之后才登记的令牌）；
+    /// - 以 task_id 为 owner 的普通/备份固定位、文件夹固定位映射、借调位映射
+    ///   （删除读取槽位字段之后才完成的分配）。
+    ///
+    /// 全部幂等。此后再发生的分配，都会被分配后的删除闸门看到"任务不在表"而回收。
+    async fn final_delete_sweep(&self, task_id: &str, group_id: Option<&str>) {
+        self.waiting_queue.write().await.retain(|id| id != task_id);
+        Self::abandon_deleted_start_static(
+            task_id,
+            group_id,
+            &self.cancellation_tokens,
+            &self.task_slot_pool,
+            &self.folder_manager,
+        )
+        .await;
+    }
+
+    /// 🔥 issue192：start_task / resume_task 分配槽位之后、真正启动之前的删除闸门。
+    ///
+    /// 命中则按 id 回收刚分配的槽位并返回 true（调用方以 Ok(()) 结束，不再启动）。
+    async fn abandon_start_if_deleted(
+        &self,
+        task_id: &str,
+        task: &Arc<Mutex<DownloadTask>>,
+    ) -> bool {
+        if !Self::start_blocked_by_delete_static(&self.tasks, task_id, task).await {
+            return false;
+        }
+        let group_id = task.lock().await.group_id.clone();
+        Self::abandon_deleted_start_static(
+            task_id,
+            group_id.as_deref(),
+            &self.cancellation_tokens,
+            &self.task_slot_pool,
+            &self.folder_manager,
+        )
+        .await;
+        true
     }
 
     /// 处理任务准备或注册失败的统一逻辑
@@ -1042,12 +1315,22 @@ impl DownloadManager {
         folder_manager: Arc<RwLock<Option<Arc<crate::downloader::FolderDownloadManager>>>>,
         // 🔥 备份任务终态失败需要走 BackupTransferNotification::Failed，
         //    避免和 publish_event() 的"备份任务跳过普通下载事件"约定冲突。
-        backup_notification_tx: Option<tokio::sync::mpsc::UnboundedSender<BackupTransferNotification>>,
+        backup_notification_tx: Option<
+            tokio::sync::mpsc::UnboundedSender<BackupTransferNotification>,
+        >,
         // 🔥 文件夹子任务终态失败必须回告 FolderDownloadManager（见函数尾部说明）
         chunk_scheduler: ChunkScheduler,
     ) {
         // 🔥 一次性读取需要的字段，避免持锁过久
-        let (group_id, is_backup, slot_id, is_borrowed_slot, uses_folder_fixed_slot, start_retry_count) = {
+        let (
+            group_id,
+            is_backup,
+            slot_id,
+            is_borrowed_slot,
+            uses_folder_fixed_slot,
+            start_retry_count,
+            deletion_requested,
+        ) = {
             let t = task.lock().await;
             (
                 t.group_id.clone(),
@@ -1056,10 +1339,13 @@ impl DownloadManager {
                 t.is_borrowed_slot,
                 t.uses_folder_fixed_slot,
                 t.start_retry_count,
+                t.deletion_token.is_cancelled(),
             )
         };
 
         // 🔥 typed rollback：先释放槽位，再处理状态变更
+        //    删除意图已出现时也必须先释放（兜底）：启动路径可能在 delete 读取槽位字段之后
+        //    才分配/写入槽位，只靠 delete 自身释放会泄漏。
         Self::release_task_slot_by_kind_static(
             &task_id,
             group_id.as_deref(),
@@ -1069,7 +1355,20 @@ impl DownloadManager {
             &task_slot_pool,
             &folder_manager,
         )
+        .await;
+
+        if deletion_requested {
+            // 删除流程接管状态/计数/持久化/事件；这里只回收令牌与槽位，不重排、不标失败。
+            Self::abandon_deleted_start_static(
+                &task_id,
+                group_id.as_deref(),
+                &cancellation_tokens,
+                &task_slot_pool,
+                &folder_manager,
+            )
             .await;
+            return;
+        }
 
         let is_folder_subtask = group_id.is_some();
 
@@ -1089,6 +1388,18 @@ impl DownloadManager {
             // 将任务状态重置为 Pending，清空槽位字段，累加 start_retry_count
             {
                 let mut t = task.lock().await;
+                if t.deletion_token.is_cancelled() {
+                    drop(t);
+                    Self::abandon_deleted_start_static(
+                        &task_id,
+                        group_id.as_deref(),
+                        &cancellation_tokens,
+                        &task_slot_pool,
+                        &folder_manager,
+                    )
+                    .await;
+                    return;
+                }
                 t.status = TaskStatus::Pending;
                 t.error = Some(error_msg);
                 t.slot_id = None;
@@ -1105,7 +1416,7 @@ impl DownloadManager {
                 is_backup,
                 is_folder_subtask,
             )
-                .await;
+            .await;
 
             // 移除取消令牌，避免泄漏
             cancellation_tokens.write().await.remove(&task_id);
@@ -1126,6 +1437,18 @@ impl DownloadManager {
         // handle_task_failure 是无 self 的 standalone async fn，无法访问 manager.owner_uid。
         let owner_uid_raw_for_failed: Option<u64> = {
             let mut t = task.lock().await;
+            if t.deletion_token.is_cancelled() {
+                drop(t);
+                Self::abandon_deleted_start_static(
+                    &task_id,
+                    group_id.as_deref(),
+                    &cancellation_tokens,
+                    &task_slot_pool,
+                    &folder_manager,
+                )
+                .await;
+                return;
+            }
             t.mark_failed(error_msg.clone());
             t.slot_id = None;
             t.is_borrowed_slot = false;
@@ -1250,9 +1573,7 @@ impl DownloadManager {
             if let Some(folder_id) = group_id {
                 let folder_mgr = self.folder_manager.read().await.clone();
                 if let Some(fm) = folder_mgr {
-                    let released = fm
-                        .release_subtask_borrowed_slot(folder_id, task_id)
-                        .await;
+                    let released = fm.release_subtask_borrowed_slot(folder_id, task_id).await;
                     debug!(
                         "release_task_slot_by_kind: 任务 {} 借调位映射已清除 (slot_id={:?})",
                         task_id, released
@@ -1293,7 +1614,10 @@ impl DownloadManager {
         let task = match self.tasks.read().await.get(task_id).cloned() {
             Some(t) => t,
             None => {
-                debug!("auto_requeue_task: 任务 {} 不存在（可能已被删除），跳过", task_id);
+                debug!(
+                    "auto_requeue_task: 任务 {} 不存在（可能已被删除），跳过",
+                    task_id
+                );
                 return Ok(());
             }
         };
@@ -1304,6 +1628,11 @@ impl DownloadManager {
         //   写者并发写同一文件导致"大小对但内容坏"（错误二）。
         {
             let t = task.lock().await;
+            // 🔥 issue192：删除流程已接管，不再重排
+            if t.deletion_token.is_cancelled() {
+                debug!("auto_requeue_task: 任务 {} 正在删除，跳过", task_id);
+                return Ok(());
+            }
             if t.status == TaskStatus::Decrypting
                 || t.finalize_spawned
                 || (t.total_size > 0 && t.downloaded_size >= t.total_size)
@@ -1319,6 +1648,10 @@ impl DownloadManager {
         // 🔥 退回次数上限：耗尽后不再重排，真正置为 Failed，让上层（文件夹重试 / 用户）接手
         {
             let mut t = task.lock().await;
+            if t.deletion_token.is_cancelled() {
+                debug!("auto_requeue_task: 任务 {} 正在删除，跳过", task_id);
+                return Ok(());
+            }
             if t.requeue_count >= MAX_AUTO_REQUEUE {
                 let error_msg = format!(
                     "自动重排 {} 次仍失败（最后原因: {}）",
@@ -1346,15 +1679,27 @@ impl DownloadManager {
                     self.backup_notification_tx.read().await.clone(),
                     self.chunk_scheduler.clone(),
                 )
-                    .await;
+                .await;
                 return Ok(());
             }
             t.requeue_count += 1;
         }
 
         // 同时取出真实 owner_uid
-        let (old_status, group_id, is_backup, slot_id, is_borrowed_slot, uses_folder_fixed_slot, task_owner_uid_raw) = {
+        let (
+            old_status,
+            group_id,
+            is_backup,
+            slot_id,
+            is_borrowed_slot,
+            uses_folder_fixed_slot,
+            task_owner_uid_raw,
+        ) = {
             let t = task.lock().await;
+            if t.deletion_token.is_cancelled() {
+                debug!("auto_requeue_task: 任务 {} 正在删除，跳过", task_id);
+                return Ok(());
+            }
             (
                 match t.status {
                     TaskStatus::Pending => "pending".to_string(),
@@ -1397,12 +1742,28 @@ impl DownloadManager {
             is_borrowed_slot,
             uses_folder_fixed_slot,
         )
-            .await;
+        .await;
 
         // 4. 清除进度、重置状态、写入冷却时间戳
         let now_ms = chrono::Utc::now().timestamp_millis();
-        {
+        // 🔥 issue192：删除检查与 Pending 状态转换必须在同一把任务锁内原子完成。
+        //    delete 在任务锁内设置 deletion_token 并按当时状态快照 was_active：
+        //    - delete 先拿锁 → 这里看到删除意图，直接返回（槽位/令牌由 delete 回收，
+        //      上面已做的取消/释放均按 owner 幂等）；
+        //    - 这里先拿锁 → 任务已是 Pending（计入活跃），delete 随后只减一次。
+        //    活跃计数口径与创建/恢复/漂移校准一致：Pending|Downloading|Decrypting 计入活跃。
+        //    因此从活跃态退回 Pending 计数不变；仅从非活跃态（Paused/Failed）退回时 +1。
+        //    （旧实现无条件 -1，会与 delete 的 was_active 扣减叠加成双减。）
+        let became_active = {
             let mut t = task.lock().await;
+            if t.deletion_token.is_cancelled() {
+                debug!("auto_requeue_task: 任务 {} 正在删除，放弃重排", task_id);
+                return Ok(());
+            }
+            let was_active = matches!(
+                t.status,
+                TaskStatus::Pending | TaskStatus::Downloading | TaskStatus::Decrypting
+            );
             t.status = TaskStatus::Pending;
             // 清零已下载大小（分片内断点续传信息保留在持久化 chunk_progress，下次调度会读取）
             t.downloaded_size = 0;
@@ -1412,10 +1773,24 @@ impl DownloadManager {
             t.slot_id = None;
             t.is_borrowed_slot = false;
             t.uses_folder_fixed_slot = false;
+            !was_active
+        };
+        if became_active {
+            self.inc_active();
         }
 
         // 5. 清理取消令牌（避免后续 start_task_internal 读到旧 token）
         self.cancellation_tokens.write().await.remove(task_id);
+
+        // 🔥 issue192：删除若在上面的锁之后才到达，它会接管计数/持久化/队列/事件，
+        //    这里不再落盘 Pending、不再入队、不再发 Pending 事件（避免复活已删除任务）。
+        if task.lock().await.deletion_token.is_cancelled() {
+            debug!(
+                "auto_requeue_task: 任务 {} 在重排途中被删除，停止后续步骤",
+                task_id
+            );
+            return Ok(());
+        }
 
         // 6. 持久化：写入错误原因但保持状态为 Pending（与内存语义一致，避免误标 Failed）
         if let Some(ref pm) = self.persistence_manager {
@@ -1430,10 +1805,20 @@ impl DownloadManager {
 
         // 7. 放回等待队列（复用 add_to_waiting_queue_for_retry，含优先级）
         let is_folder_subtask = group_id.is_some();
-        self.add_to_waiting_queue_for_retry(task_id, is_backup, is_folder_subtask).await;
+        self.add_to_waiting_queue_for_retry(task_id, is_backup, is_folder_subtask)
+            .await;
 
-        // 8. 活跃计数 -1（退回等待队列不算活跃）
-        self.dec_active();
+        // 8. 入队后复核删除意图：delete 若在入队前已完成两次 retain，这里补删残留入队项，
+        //    且不再发送 Pending 事件；若 delete 在复核之后才设置意图，它自己的 retain 会清掉入队项。
+        //    （活跃计数已在第 4 步按状态口径处理，不再无条件 -1。）
+        if task.lock().await.deletion_token.is_cancelled() {
+            self.waiting_queue.write().await.retain(|id| id != task_id);
+            debug!(
+                "auto_requeue_task: 任务 {} 入队后发现已删除，撤回入队项",
+                task_id
+            );
+            return Ok(());
+        }
 
         // 9. 发送 StatusChanged 事件（携带退回原因）
         // 🔥 备份任务走 BackupTransferNotification::StatusChanged（publish_event 会跳过备份任务），
@@ -1480,7 +1865,7 @@ impl DownloadManager {
 
                 owner_uid: Some(task_owner_uid_raw),
             })
-                .await;
+            .await;
         }
 
         Ok(())
@@ -1500,7 +1885,7 @@ impl DownloadManager {
             is_backup,
             is_folder_subtask,
         )
-            .await;
+        .await;
     }
 
     /// 🔥 检查任务是否处于退回冷却中
@@ -1592,6 +1977,19 @@ impl DownloadManager {
             return;
         }
 
+        // Acquire admission before spawning any detached loop. A cancellation
+        // during configuration loading must not create background work.
+        let Some(speed_guard) = chunk_scheduler.track_worker(task_id, &cancellation_token) else {
+            return;
+        };
+        let Some(stagnation_guard) = chunk_scheduler.track_worker(task_id, &cancellation_token)
+        else {
+            return;
+        };
+        let Some(refresh_guard) = chunk_scheduler.track_worker(task_id, &cancellation_token) else {
+            return;
+        };
+
         // 每个任务独立一个协调器，防止三条循环并发刷新同一个任务
         let refresh_coordinator = Arc::new(RefreshCoordinator::new(
             cdn_config.to_refresh_coordinator_config(),
@@ -1629,14 +2027,46 @@ impl DownloadManager {
             url_health,
             download_client,
             refresh_coordinator,
-            cancellation_token,
+            cancellation_token.clone(),
             cdn_config.refresh_interval_minutes,
         );
+
+        Self::join_detection_loop(
+            speed_guard,
+            _speed_anomaly_handle,
+            cancellation_token.clone(),
+        );
+        Self::join_detection_loop(
+            stagnation_guard,
+            _stagnation_handle,
+            cancellation_token.clone(),
+        );
+        Self::join_detection_loop(refresh_guard, _periodic_refresh_handle, cancellation_token);
 
         info!(
             "📈 任务 {} CDN链接检测已启动（速度异常 + 线程停滞 + 每 {} 分钟定时刷新）",
             task_id, cdn_config.refresh_interval_minutes
         );
+    }
+
+    // Detection loops only perform network/memory work, so aborting them is
+    // safe (unlike workers with outstanding tokio::fs or spawn_blocking IO).
+    fn join_detection_loop(
+        guard: tokio_util::task::task_tracker::TaskTrackerToken,
+        mut handle: tokio::task::JoinHandle<()>,
+        token: CancellationToken,
+    ) {
+        tokio::spawn(async move {
+            let _guard = guard;
+            tokio::select! {
+                biased;
+                _ = token.cancelled() => {
+                    handle.abort();
+                    let _ = handle.await;
+                }
+                _ = &mut handle => {}
+            }
+        });
     }
 
     /// 内部方法：真正启动一个任务
@@ -1713,22 +2143,22 @@ impl DownloadManager {
         let app_config_arc_clone = deps.app_config.clone();
         let max_retries = deps.max_retries;
 
+        let Some(worker_guard) = chunk_scheduler_clone.track_worker(&id_clone, &cancellation_token)
+        else {
+            return;
+        };
         tokio::spawn(async move {
+            let _worker_guard = worker_guard;
             // 获取 WebSocket 管理器和文件夹进度发送器
             let ws_manager = ws_manager_arc_clone.read().await.clone();
-            let folder_progress_tx =
-                folder_progress_tx_arc_clone.read().await.clone();
-            let backup_notification_tx =
-                backup_notification_tx_arc_clone.read().await.clone();
+            let folder_progress_tx = folder_progress_tx_arc_clone.read().await.clone();
+            let backup_notification_tx = backup_notification_tx_arc_clone.read().await.clone();
             let snapshot_manager = snapshot_manager_arc_clone.read().await.clone(); // 🔥 获取快照管理器
             let encryption_config_store = encryption_config_store_arc_clone.read().await.clone(); // 🔥 获取加密配置存储
-            // 🔥 文件夹管理器（构造 TaskScheduleInfo 时使用）
+                                                                                                  // 🔥 文件夹管理器（构造 TaskScheduleInfo 时使用）
             let folder_manager_for_task = folder_manager_arc_clone.read().await.clone();
             let prepare_result = engine_clone
-                .prepare_for_scheduling(
-                    task_clone.clone(),
-                    cancellation_token.clone(),
-                )
+                .prepare_for_scheduling(task_clone.clone(), cancellation_token.clone())
                 .await;
 
             // 探测完成后，先检查是否被取消
@@ -1739,15 +2169,16 @@ impl DownloadManager {
 
             match prepare_result {
                 Ok((
-                       client,
-                       cookie,
-                       referer,
-                       url_health,
-                       output_path,
-                       chunk_size,
-                       chunk_manager,
-                       speed_calc,
-                   )) => {
+                    client,
+                    cookie,
+                    referer,
+                    url_health,
+                    output_path,
+                    chunk_size,
+                    chunk_manager,
+                    speed_calc,
+                    output_reused,
+                )) => {
                     // 获取文件总大小、远程路径和 fs_id
                     // 🔥 同时读取 is_borrowed_slot / uses_folder_fixed_slot，用于下方 prepare 后 touch 的 owner 判定
                     let (
@@ -1795,17 +2226,20 @@ impl DownloadManager {
                     //   - 文件夹 fixed/borrowed 槽位 → pool owner = group_id
                     //   - 普通全局 fixed / backup 槽位 → pool owner = task_id
                     {
-                        let prepare_touch_id = if (uses_folder_fixed_slot
-                            || is_borrowed_slot)
-                            && group_id.is_some()
-                        {
-                            group_id.clone().unwrap()
-                        } else {
-                            id_clone.clone()
-                        };
+                        let prepare_touch_id =
+                            if (uses_folder_fixed_slot || is_borrowed_slot) && group_id.is_some() {
+                                group_id.clone().unwrap()
+                            } else {
+                                id_clone.clone()
+                            };
                         task_slot_pool_clone.touch_slot(&prepare_touch_id).await;
                     }
 
+                    let event_task = task_clone.lock().await;
+                    if cancellation_token.is_cancelled() || event_task.deletion_token.is_cancelled()
+                    {
+                        return;
+                    }
                     // 🔥 发送状态变更事件：pending → downloading
                     // 此时 prepare_for_scheduling 已完成，任务状态已变为 Downloading
                     if is_backup {
@@ -1816,7 +2250,8 @@ impl DownloadManager {
                                 task_id: id_clone.clone(),
                                 task_type: TransferTaskType::Download,
                                 old_status: crate::autobackup::events::TransferTaskStatus::Pending,
-                                new_status: crate::autobackup::events::TransferTaskStatus::Transferring,
+                                new_status:
+                                    crate::autobackup::events::TransferTaskStatus::Transferring,
                             };
                             let _ = tx.send(notification);
                         }
@@ -1836,6 +2271,8 @@ impl DownloadManager {
                             group_id.clone(),
                         );
                     }
+
+                    drop(event_task);
 
                     // 🔥 检测是否为加密文件，并获取 key_version
                     let (is_encrypted, encryption_key_version) = {
@@ -1859,7 +2296,10 @@ impl DownloadManager {
                                         Some(snapshot_info.key_version)
                                     }
                                     Ok(None) => {
-                                        debug!("{task_label} {} 在映射表中未找到加密信息", id_clone);
+                                        debug!(
+                                            "{task_label} {} 在映射表中未找到加密信息",
+                                            id_clone
+                                        );
                                         None
                                     }
                                     Err(e) => {
@@ -1880,28 +2320,34 @@ impl DownloadManager {
                     // 🔥 注册任务到持久化管理器
                     // 显式传 task.owner_uid
                     if let Some(ref pm) = persistence_manager_clone {
-                        if let Err(e) = pm.lock().await.register_download_task(
-                            id_clone.clone(),
-                            fs_id,
-                            remote_path.clone(),
-                            local_path.clone(),
-                            total_size,
-                            chunk_size,
-                            total_chunks,
-                            group_id.clone(),
-                            group_root.clone(),
-                            relative_path.clone(),
-                            is_backup,
-                            backup_config_id.clone(),
-                            is_encrypted,
-                            encryption_key_version,
-                            transfer_task_id.clone(),
-                            Some(task_owner_uid.raw()),
-                        ) {
-                            warn!(
-                                "{path_label}：注册任务到持久化管理器失败: {}",
-                                e
-                            );
+                        let registration = {
+                            let pm = pm.lock().await;
+                            let t = task_clone.lock().await;
+                            if cancellation_token.is_cancelled() || t.deletion_token.is_cancelled()
+                            {
+                                return;
+                            }
+                            pm.register_download_task(
+                                id_clone.clone(),
+                                fs_id,
+                                remote_path.clone(),
+                                local_path.clone(),
+                                total_size,
+                                chunk_size,
+                                total_chunks,
+                                group_id.clone(),
+                                group_root.clone(),
+                                relative_path.clone(),
+                                is_backup,
+                                backup_config_id.clone(),
+                                is_encrypted,
+                                encryption_key_version,
+                                transfer_task_id.clone(),
+                                Some(task_owner_uid.raw()),
+                            )
+                        };
+                        if let Err(e) = registration {
+                            warn!("{path_label}：注册任务到持久化管理器失败: {}", e);
                         } else {
                             // 🔥 任务已落盘 → 把对应文件从 pending_files 摘掉，
                             //    与 start_task_internal 保持一致。
@@ -1918,8 +2364,16 @@ impl DownloadManager {
                             }
                         }
 
+                        // 临时文件是新建的：断点进度对应的数据已不存在，作废后从头下载，
+                        // 否则已完成分片会对应到全新文件里的空洞
+                        if !output_reused {
+                            pm.lock().await.reset_download_progress(&id_clone);
+                        }
+
                         // 🔥 修复：从持久化管理器获取已完成的分片，并标记到 ChunkManager（实现真正的断点续传）
-                        if let Some(completed_chunks) = pm.lock().await.get_completed_chunks(&id_clone) {
+                        if let Some(completed_chunks) =
+                            pm.lock().await.get_completed_chunks(&id_clone)
+                        {
                             let mut cm = chunk_manager.lock().await;
                             let mut completed_count = 0;
                             for chunk_index in completed_chunks.iter() {
@@ -1934,7 +2388,9 @@ impl DownloadManager {
                             }
                         }
                         // 🔥 恢复分片内部分进度（分片内断点续传）
-                        if let Some(partial_progress) = pm.lock().await.get_partial_progress(&id_clone) {
+                        if let Some(partial_progress) =
+                            pm.lock().await.get_partial_progress(&id_clone)
+                        {
                             let mut cm = chunk_manager.lock().await;
                             let mut partial_count = 0;
                             for (chunk_index, bytes_downloaded) in &partial_progress {
@@ -1950,8 +2406,7 @@ impl DownloadManager {
                         }
                     }
 
-                    let max_concurrent_chunks =
-                        calculate_task_max_chunks(total_size);
+                    let max_concurrent_chunks = calculate_task_max_chunks(total_size);
                     info!(
                         "{task_label} {} 文件大小 {} 字节, 最大并发分片数: {}",
                         id_clone, total_size, max_concurrent_chunks
@@ -1960,12 +2415,9 @@ impl DownloadManager {
                     // 为速度异常检测保存需要的引用
                     let url_health_for_detection = url_health.clone();
                     let client_for_detection = client.read().unwrap().clone();
-                    let cancellation_token_for_detection =
-                        cancellation_token.clone();
-                    let chunk_scheduler_for_detection =
-                        chunk_scheduler_clone.clone();
-                    let app_config_for_detection =
-                        app_config_arc_clone.clone();
+                    let cancellation_token_for_detection = cancellation_token.clone();
+                    let chunk_scheduler_for_detection = chunk_scheduler_clone.clone();
+                    let app_config_for_detection = app_config_arc_clone.clone();
 
                     // 🔥 获取任务的槽位信息
                     let (slot_id, is_borrowed_slot) = {
@@ -1975,9 +2427,11 @@ impl DownloadManager {
 
                     // 创建任务级共享槽位刷新节流器（所有分片共享，防止分片切换重置计时）
                     let touch_id = group_id.clone().unwrap_or_else(|| id_clone.clone());
-                    let slot_touch_throttler = Arc::new(crate::task_slot_pool::SlotTouchThrottler::new(
-                        task_slot_pool_clone.clone(), touch_id,
-                    ));
+                    let slot_touch_throttler =
+                        Arc::new(crate::task_slot_pool::SlotTouchThrottler::new(
+                            task_slot_pool_clone.clone(),
+                            touch_id,
+                        ));
 
                     // 🔥 构造 HTTP/2 降级触发器闭包：根据信号增减 engine 内部计数
                     let engine_for_trigger = engine_clone.clone();
@@ -2010,12 +2464,9 @@ impl DownloadManager {
                         // 🔥 任务级连续分片失败计数器，达阀触发 auto_requeue
                         consecutive_chunk_failures: Arc::new(AtomicU32::new(0)),
                         max_concurrent_chunks,
-                        persistence_manager: persistence_manager_clone
-                            .clone(),
+                        persistence_manager: persistence_manager_clone.clone(),
                         ws_manager: ws_manager.clone(),
-                        progress_throttler: Arc::new(
-                            ProgressThrottler::default(),
-                        ),
+                        progress_throttler: Arc::new(ProgressThrottler::default()),
                         folder_progress_tx: folder_progress_tx.clone(),
                         backup_notification_tx: backup_notification_tx.clone(),
                         // 🔥 任务位借调机制字段
@@ -2045,16 +2496,11 @@ impl DownloadManager {
                     };
 
                     // 注册任务到调度器
-                    match chunk_scheduler_clone
-                        .register_task(task_info)
-                        .await
-                    {
-                        Ok(()) => {
+                    match chunk_scheduler_clone.register_task(task_info).await {
+                        Ok(false) => return,
+                        Ok(true) => {
                             // 注册成功，启动速度异常检测循环和线程停滞检测循环
-                            info!(
-                                "{task_label} {} 注册成功，启动CDN链接检测",
-                                id_clone
-                            );
+                            info!("{task_label} {} 注册成功，启动CDN链接检测", id_clone);
 
                             // 🔥 成功注册即视为"启动成功"，清零 start_retry_count
                             {
@@ -2079,9 +2525,12 @@ impl DownloadManager {
                                 app_config_for_detection,
                                 &id_clone,
                             )
-                                .await;
+                            .await;
                         }
                         Err(e) => {
+                            if cancellation_token.is_cancelled() {
+                                return;
+                            }
                             let error_msg = e.to_string();
                             error!("{path_label}：注册任务失败: {}", error_msg);
 
@@ -2100,7 +2549,7 @@ impl DownloadManager {
                                 backup_notification_tx,
                                 chunk_scheduler_for_failure,
                             )
-                                .await;
+                            .await;
                         }
                     }
                 }
@@ -2123,43 +2572,63 @@ impl DownloadManager {
                         backup_notification_tx,
                         chunk_scheduler_for_failure,
                     )
-                        .await;
+                    .await;
                 }
             }
         });
     }
     async fn start_task_internal(&self, task_id: &str) -> Result<()> {
-        let task = self
-            .tasks
-            .read()
-            .await
-            .get(task_id)
-            .cloned()
-            .context("任务不存在")?;
+        let task = self.tasks.read().await.get(task_id).cloned();
+        let Some(task) = task else {
+            // 🔥 issue192：调用方可能已为其分配了槽位/登记了令牌，而 delete 已把任务移出表。
+            //    按 id 幂等回收（group 未知时只覆盖普通/备份固定位；文件夹映射由调用方的
+            //    分配后闸门或 delete 的最终清扫负责）。
+            Self::abandon_deleted_start_static(
+                task_id,
+                None,
+                &self.cancellation_tokens,
+                &self.task_slot_pool,
+                &self.folder_manager,
+            )
+            .await;
+            anyhow::bail!("任务不存在");
+        };
 
         // 🔥 关键修复：检查任务是否有"可用的槽位"
         // 三种合法的"已持有槽位"情形（任一满足即可启动）：
         //   1. slot_id=Some           → 普通固定槽位 / 借调槽位
         //   2. uses_folder_fixed_slot → 文件夹固定槽位（task_slot_pool 不可见，但已由 folder_manager 分配）
         // 仅当三者都不成立时才视为"无槽位"。
-        let (has_slot, is_folder_task, uses_folder_fixed_slot) = {
+        let (has_slot, is_folder_task, uses_folder_fixed_slot, start_group_id, deleting) = {
             let t = task.lock().await;
             (
                 t.slot_id.is_some(),
                 t.group_id.is_some(),
                 t.uses_folder_fixed_slot,
+                t.group_id.clone(),
+                t.deletion_token.is_cancelled(),
             )
         };
+        // 🔥 issue192：删除中的任务不得启动/重新入队；调用方可能已为其分配槽位，按 id 回收
+        if deleting {
+            Self::abandon_deleted_start_static(
+                task_id,
+                start_group_id.as_deref(),
+                &self.cancellation_tokens,
+                &self.task_slot_pool,
+                &self.folder_manager,
+            )
+            .await;
+            return Ok(());
+        }
         let has_any_slot = has_slot || uses_folder_fixed_slot;
 
         // 🔥 文件夹子任务必须已持有某种槽位才能启动
         if is_folder_task && !has_any_slot {
-            warn!(
-                "文件夹子任务 {} 没有槽位，无法启动，加入等待队列",
-                task_id
-            );
+            warn!("文件夹子任务 {} 没有槽位，无法启动，加入等待队列", task_id);
             // 🔥 使用优先级方法：文件夹子任务优先级介于普通任务和备份任务之间
-            self.add_to_waiting_queue_with_task_type(task_id, false, true).await;
+            self.add_to_waiting_queue_with_task_type(task_id, false, true)
+                .await;
             return Ok(());
         }
 
@@ -2174,6 +2643,20 @@ impl DownloadManager {
             .write()
             .await
             .insert(task_id.to_string(), cancellation_token.clone());
+
+        // 🔥 issue192：先登记令牌再复核删除意图（与等待队列消费点同一闸门）：
+        //    delete 若在复核之后设置意图，其屏障必能取消这枚令牌；否则这里回收令牌与槽位。
+        if Self::start_blocked_by_delete_static(&self.tasks, task_id, &task).await {
+            Self::abandon_deleted_start_static(
+                task_id,
+                start_group_id.as_deref(),
+                &self.cancellation_tokens,
+                &self.task_slot_pool,
+                &self.folder_manager,
+            )
+            .await;
+            return Ok(());
+        }
 
         // 准备任务（获取下载链接、创建分片管理器等）
         let engine = self.engine.clone();
@@ -2203,14 +2686,19 @@ impl DownloadManager {
         // 共享 manager 设计下 self.owner_uid 不可靠（同一个 Arc 服务多个账号）。
         // 事件归属一律读 `task.owner_uid`（已在下方 prepare 后从 task 读出 task_owner_uid）。
 
+        let Some(worker_guard) = chunk_scheduler.track_worker(&task_id_clone, &cancellation_token)
+        else {
+            return Ok(());
+        };
         tokio::spawn(async move {
+            let _worker_guard = worker_guard;
             // 获取 WebSocket 管理器和文件夹进度发送器
             let ws_manager = ws_manager_arc.read().await.clone();
             let folder_progress_tx = folder_progress_tx_arc.read().await.clone();
             let backup_notification_tx = backup_notification_tx_arc.read().await.clone();
             let snapshot_manager = snapshot_manager_arc.read().await.clone(); // 🔥 获取快照管理器
             let encryption_config_store = encryption_config_store_arc.read().await.clone(); // 🔥 获取加密配置存储
-            // 🔥 文件夹管理器（scheduler 调度时需要）
+                                                                                            // 🔥 文件夹管理器（scheduler 调度时需要）
             let folder_manager_clone_for_schedule = folder_manager_arc_clone.read().await.clone();
             // 准备任务
             let prepare_result = engine
@@ -2225,15 +2713,16 @@ impl DownloadManager {
 
             match prepare_result {
                 Ok((
-                       client,
-                       cookie,
-                       referer,
-                       url_health,
-                       output_path,
-                       chunk_size,
-                       chunk_manager,
-                       speed_calc,
-                   )) => {
+                    client,
+                    cookie,
+                    referer,
+                    url_health,
+                    output_path,
+                    chunk_size,
+                    chunk_manager,
+                    speed_calc,
+                    output_reused,
+                )) => {
                     // 获取文件总大小、远程路径和 fs_id（用于探测恢复链接和速度异常检测）
                     // 🔥 同时读取 is_borrowed_slot / uses_folder_fixed_slot，用于下方 prepare 后 touch 的 owner 判定
                     let (
@@ -2281,16 +2770,20 @@ impl DownloadManager {
                     //   - 文件夹 fixed/borrowed 槽位 → pool owner = group_id
                     //   - 普通全局 fixed / backup 槽位 → pool owner = task_id
                     {
-                        let prepare_touch_id = if (uses_folder_fixed_slot || is_borrowed_slot)
-                            && group_id.is_some()
-                        {
-                            group_id.clone().unwrap()
-                        } else {
-                            task_id_clone.clone()
-                        };
+                        let prepare_touch_id =
+                            if (uses_folder_fixed_slot || is_borrowed_slot) && group_id.is_some() {
+                                group_id.clone().unwrap()
+                            } else {
+                                task_id_clone.clone()
+                            };
                         task_slot_pool_clone.touch_slot(&prepare_touch_id).await;
                     }
 
+                    let event_task = task_clone.lock().await;
+                    if cancellation_token.is_cancelled() || event_task.deletion_token.is_cancelled()
+                    {
+                        return;
+                    }
                     // 🔥 发送状态变更事件：pending → downloading
                     // 此时 prepare_for_scheduling 已完成，任务状态已变为 Downloading
                     if is_backup {
@@ -2301,7 +2794,8 @@ impl DownloadManager {
                                 task_id: task_id_clone.clone(),
                                 task_type: TransferTaskType::Download,
                                 old_status: crate::autobackup::events::TransferTaskStatus::Pending,
-                                new_status: crate::autobackup::events::TransferTaskStatus::Transferring,
+                                new_status:
+                                    crate::autobackup::events::TransferTaskStatus::Transferring,
                             };
                             let _ = tx.send(notification);
                         }
@@ -2321,6 +2815,8 @@ impl DownloadManager {
                             group_id.clone(),
                         );
                     }
+
+                    drop(event_task);
 
                     // 🔥 检测是否为加密文件，并获取 key_version
                     let (is_encrypted, encryption_key_version) = {
@@ -2367,24 +2863,33 @@ impl DownloadManager {
                     // 启动账号与 task 实际归属不一致（per-uid manager 架构下 PersistenceManager
                     // 是 manager 自己 uid 的 sqlite，但跨 manager 历史路径仍可能出现错配）。
                     if let Some(ref pm) = persistence_manager {
-                        if let Err(e) = pm.lock().await.register_download_task(
-                            task_id_clone.clone(),
-                            fs_id,
-                            remote_path.clone(),
-                            local_path.clone(),
-                            total_size,
-                            chunk_size,
-                            total_chunks,
-                            group_id.clone(),
-                            group_root.clone(),
-                            relative_path.clone(),
-                            is_backup,
-                            backup_config_id.clone(),
-                            is_encrypted,
-                            encryption_key_version,
-                            transfer_task_id.clone(),
-                            Some(task_owner_uid.raw()),
-                        ) {
+                        let registration = {
+                            let pm = pm.lock().await;
+                            let t = task_clone.lock().await;
+                            if cancellation_token.is_cancelled() || t.deletion_token.is_cancelled()
+                            {
+                                return;
+                            }
+                            pm.register_download_task(
+                                task_id_clone.clone(),
+                                fs_id,
+                                remote_path.clone(),
+                                local_path.clone(),
+                                total_size,
+                                chunk_size,
+                                total_chunks,
+                                group_id.clone(),
+                                group_root.clone(),
+                                relative_path.clone(),
+                                is_backup,
+                                backup_config_id.clone(),
+                                is_encrypted,
+                                encryption_key_version,
+                                transfer_task_id.clone(),
+                                Some(task_owner_uid.raw()),
+                            )
+                        };
+                        if let Err(e) = registration {
                             warn!("注册任务到持久化管理器失败: {}", e);
                         } else {
                             // 🔥 任务已落盘 → 通知 folder_manager 把对应文件从
@@ -2402,8 +2907,16 @@ impl DownloadManager {
                             );
                         }
 
+                        // 临时文件是新建的：断点进度对应的数据已不存在，作废后从头下载，
+                        // 否则已完成分片会对应到全新文件里的空洞
+                        if !output_reused {
+                            pm.lock().await.reset_download_progress(&task_id_clone);
+                        }
+
                         // 🔥 修复：从持久化管理器获取已完成的分片，并标记到 ChunkManager（实现真正的断点续传）
-                        if let Some(completed_chunks) = pm.lock().await.get_completed_chunks(&task_id_clone) {
+                        if let Some(completed_chunks) =
+                            pm.lock().await.get_completed_chunks(&task_id_clone)
+                        {
                             let mut cm = chunk_manager.lock().await;
                             let mut completed_count = 0;
                             for chunk_index in completed_chunks.iter() {
@@ -2418,7 +2931,9 @@ impl DownloadManager {
                             }
                         }
                         // 🔥 恢复分片内部分进度（分片内断点续传）
-                        if let Some(partial_progress) = pm.lock().await.get_partial_progress(&task_id_clone) {
+                        if let Some(partial_progress) =
+                            pm.lock().await.get_partial_progress(&task_id_clone)
+                        {
                             let mut cm = chunk_manager.lock().await;
                             let mut partial_count = 0;
                             for (chunk_index, bytes_downloaded) in &partial_progress {
@@ -2456,9 +2971,11 @@ impl DownloadManager {
 
                     // 🔥 创建任务级共享槽位刷新节流器（所有分片共享，防止分片切换重置计时）
                     let touch_id = group_id.clone().unwrap_or_else(|| task_id_clone.clone());
-                    let slot_touch_throttler = Arc::new(crate::task_slot_pool::SlotTouchThrottler::new(
-                        task_slot_pool_clone.clone(), touch_id,
-                    ));
+                    let slot_touch_throttler =
+                        Arc::new(crate::task_slot_pool::SlotTouchThrottler::new(
+                            task_slot_pool_clone.clone(),
+                            touch_id,
+                        ));
 
                     // 🔥 构造 HTTP/2 降级触发器闭包：根据信号增减 engine 内部计数
                     let engine_for_trigger = engine.clone();
@@ -2524,7 +3041,8 @@ impl DownloadManager {
 
                     // 注册到调度器
                     match chunk_scheduler.register_task(task_info).await {
-                        Ok(()) => {
+                        Ok(false) => return,
+                        Ok(true) => {
                             // 注册成功，启动速度异常检测循环和线程停滞检测循环
                             info!("任务 {} 注册成功，启动CDN链接检测", task_id_clone);
 
@@ -2553,9 +3071,12 @@ impl DownloadManager {
                                 app_config_for_detection,
                                 &task_id_clone,
                             )
-                                .await;
+                            .await;
                         }
                         Err(e) => {
+                            if cancellation_token.is_cancelled() {
+                                return;
+                            }
                             let error_msg = e.to_string();
                             error!("注册任务到调度器失败: {}", error_msg);
 
@@ -2574,7 +3095,7 @@ impl DownloadManager {
                                 backup_notification_tx,
                                 chunk_scheduler_for_failure,
                             )
-                                .await;
+                            .await;
 
                             // 不在这里调用 try_start_waiting_tasks，避免循环引用
                         }
@@ -2599,7 +3120,7 @@ impl DownloadManager {
                         backup_notification_tx,
                         chunk_scheduler_for_failure,
                     )
-                        .await;
+                    .await;
 
                     // 不在这里调用 try_start_waiting_tasks，避免循环引用
                 }
@@ -2673,16 +3194,30 @@ impl DownloadManager {
                 Some(id) => {
                     // 🔥 获取任务信息：是否为备份任务、是否需要槽位、是否为文件夹子任务、group_id、next_retry_at
                     // needs_slot 同时排除 uses_folder_fixed_slot=true 的子任务，避免它们重新申请槽位
-                    let (is_backup, needs_slot, is_folder_subtask, try_start_group_id, next_retry_at) = {
+                    let (
+                        task_arc,
+                        is_backup,
+                        needs_slot,
+                        is_folder_subtask,
+                        try_start_group_id,
+                        next_retry_at,
+                    ) = {
                         if let Some(task) = self.tasks.read().await.get(&id).cloned() {
                             let t = task.lock().await;
-                            (
+                            // 🔥 issue192：删除中的任务出队后直接丢弃，不分配槽位、不放回队列
+                            if t.deletion_token.is_cancelled() {
+                                debug!("等待队列中的任务 {} 正在删除，跳过", id);
+                                continue;
+                            }
+                            let fields = (
                                 t.is_backup,
                                 t.slot_id.is_none() && !t.uses_folder_fixed_slot,
                                 t.group_id.is_some(),
                                 t.group_id.clone(),
                                 t.next_retry_at,
-                            )
+                            );
+                            drop(t);
+                            (task, fields.0, fields.1, fields.2, fields.3, fields.4)
                         } else {
                             // 任务不存在，跳过
                             warn!("等待队列中的任务 {} 不存在，跳过", id);
@@ -2700,12 +3235,24 @@ impl DownloadManager {
                         if chrono::Utc::now().timestamp_millis() < until_ms {
                             // 若本轮所有候选都冷却中，跳出避免死循环
                             if skipped_cooling.contains(&id) {
-                                self.waiting_queue.write().await.push_back(id);
-                                debug!("try_start_waiting_tasks: 队列中任务全部处于冷却期，暂停启动");
+                                Self::requeue_back_if_alive_static(
+                                    &self.waiting_queue,
+                                    &self.tasks,
+                                    id,
+                                )
+                                .await;
+                                debug!(
+                                    "try_start_waiting_tasks: 队列中任务全部处于冷却期，暂停启动"
+                                );
                                 break;
                             }
                             skipped_cooling.insert(id.clone());
-                            self.waiting_queue.write().await.push_back(id);
+                            Self::requeue_back_if_alive_static(
+                                &self.waiting_queue,
+                                &self.tasks,
+                                id,
+                            )
+                            .await;
                             continue;
                         }
                     }
@@ -2715,7 +3262,12 @@ impl DownloadManager {
                         let has_normal_waiting = self.has_normal_tasks_waiting().await;
                         if has_normal_waiting {
                             // 有普通任务等待，备份任务放回队列末尾，让普通任务先执行
-                            self.waiting_queue.write().await.push_back(id);
+                            Self::requeue_back_if_alive_static(
+                                &self.waiting_queue,
+                                &self.tasks,
+                                id,
+                            )
+                            .await;
                             info!("备份任务让位：有普通任务等待，备份任务放回队列末尾");
                             continue;
                         }
@@ -2727,8 +3279,7 @@ impl DownloadManager {
                     //    对于只能走全局槽位的任务，若 available_slots==0，放回队头并跳出：
                     //    避免对文件夹任务造成连锁阻塞。
                     let mut available_slots = self.task_slot_pool.available_slots().await;
-                    let can_try_folder_fixed_slot =
-                        needs_slot && is_folder_subtask && !is_backup;
+                    let can_try_folder_fixed_slot = needs_slot && is_folder_subtask && !is_backup;
 
                     // 🔥 「每个任务保底一个固定槽位」不变式：等待队列重试路径也要能回收借调位
                     //
@@ -2753,12 +3304,18 @@ impl DownloadManager {
                         // 必须走全局槽位但 pool 已空 → 放回队尾并跳过
                         // 若本轮此 id 已经因同一原因被放回过，说明队列里所有此类任务都过不去，跳出
                         if skipped_no_global_slot.contains(&id) {
-                            self.waiting_queue.write().await.push_back(id);
+                            Self::requeue_back_if_alive_static(
+                                &self.waiting_queue,
+                                &self.tasks,
+                                id,
+                            )
+                            .await;
                             debug!("try_start_waiting_tasks: 全局槽位耗尽且队列中剩余任务均需全局槽，暂停启动");
                             break;
                         }
                         skipped_no_global_slot.insert(id.clone());
-                        self.waiting_queue.write().await.push_back(id);
+                        Self::requeue_back_if_alive_static(&self.waiting_queue, &self.tasks, id)
+                            .await;
                         continue;
                     }
 
@@ -2796,10 +3353,9 @@ impl DownloadManager {
                                         "⚡ 文件夹子任务 {} 占用文件夹 {} 的固定槽位，已刷新槽位时间戳",
                                         id, folder_id
                                     );
-                                } else if let Some(slot_id) = Box::pin(
-                                    fm.acquire_borrowed_slot_for_subtask(folder_id, &id),
-                                )
-                                    .await
+                                } else if let Some(slot_id) =
+                                    Box::pin(fm.acquire_borrowed_slot_for_subtask(folder_id, &id))
+                                        .await
                                 {
                                     // 🔥 固定位已被同组另一个子任务占着 → 走借调位
                                     //
@@ -2843,7 +3399,12 @@ impl DownloadManager {
                             } else {
                                 // 分配失败，放回队列末尾（备份任务优先级最低）
                                 warn!("无法为备份任务 {} 分配槽位，放回等待队列末尾", id);
-                                self.waiting_queue.write().await.push_back(id);
+                                Self::requeue_back_if_alive_static(
+                                    &self.waiting_queue,
+                                    &self.tasks,
+                                    id,
+                                )
+                                .await;
                                 break;
                             }
                         } else {
@@ -2853,15 +3414,20 @@ impl DownloadManager {
                                     &self.folder_manager,
                                     try_start_group_id.as_deref(),
                                 )
-                                    .await
+                                .await
                             } else {
                                 TaskPriority::Normal
                             };
-                            let task_type_str = if is_folder_subtask { "文件夹子任务" } else { "普通任务" };
+                            let task_type_str = if is_folder_subtask {
+                                "文件夹子任务"
+                            } else {
+                                "普通任务"
+                            };
 
-                            let mut result = self.task_slot_pool.allocate_fixed_slot_with_priority(
-                                &id, false, priority
-                            ).await;
+                            let mut result = self
+                                .task_slot_pool
+                                .allocate_fixed_slot_with_priority(&id, false, priority)
+                                .await;
 
                             // 🔥 顶层任务（非文件夹子任务）拿不到固定位时，
                             //    先回收一个「借了没用」的文件夹借调位再试一次。
@@ -2898,17 +3464,40 @@ impl DownloadManager {
                                         info!("{} {} 抢占了槽位持有者 {}: slot_id={}，已刷新槽位时间戳", task_type_str, id, preempted_id, sid);
                                         self.handle_preempted_slot_owner(&preempted_id).await;
                                     } else {
-                                        info!("为{} {} 分配槽位: {}，已刷新槽位时间戳", task_type_str, id, sid);
+                                        info!(
+                                            "为{} {} 分配槽位: {}，已刷新槽位时间戳",
+                                            task_type_str, id, sid
+                                        );
                                     }
                                 }
                                 None => {
                                     // 分配失败，使用优先级方法放回队列
                                     warn!("无法为{} {} 分配槽位，放回等待队列", task_type_str, id);
-                                    self.add_to_waiting_queue_with_task_type(&id, is_backup, is_folder_subtask).await;
+                                    self.add_to_waiting_queue_with_task_type(
+                                        &id,
+                                        is_backup,
+                                        is_folder_subtask,
+                                    )
+                                    .await;
                                     break;
                                 }
                             }
                         }
+                    }
+
+                    // 🔥 issue192：删除可能发生在出队检查与槽位分配之间（甚至已把任务移出
+                    //    tasks 表，使上面的槽位字段写入落空）。分配之后复核，命中则按 id
+                    //    回收刚分配的槽位，不清错误、不启动。
+                    if Self::start_blocked_by_delete_static(&self.tasks, &id, &task_arc).await {
+                        Self::abandon_deleted_start_static(
+                            &id,
+                            try_start_group_id.as_deref(),
+                            &self.cancellation_tokens,
+                            &self.task_slot_pool,
+                            &self.folder_manager,
+                        )
+                        .await;
+                        continue;
                     }
 
                     // 🔥 任务被真正拉起：清除冷却字段和错误信息
@@ -2995,7 +3584,8 @@ impl DownloadManager {
                                 }
                             };
                             if cooling {
-                                waiting_queue.write().await.push_back(id);
+                                Self::requeue_back_if_alive_static(&waiting_queue, &tasks, id)
+                                    .await;
                                 // 冷却任务放回队尾，跳出当前循环等待下一轮 tick
                                 break;
                             }
@@ -3007,6 +3597,11 @@ impl DownloadManager {
                                 // 文件夹固定槽位子任务（uses_folder_fixed_slot=true）不需要再申请槽位
                                 let (needs_slot, is_backup, is_folder_subtask, monitor_group_id) = {
                                     let t = task.lock().await;
+                                    // 🔥 issue192：删除中的任务出队后直接丢弃
+                                    if t.deletion_token.is_cancelled() {
+                                        debug!("等待队列中的任务 {} 正在删除，跳过", id);
+                                        continue;
+                                    }
                                     (
                                         t.slot_id.is_none() && !t.uses_folder_fixed_slot,
                                         t.is_backup,
@@ -3024,13 +3619,20 @@ impl DownloadManager {
                                 let available_slots = task_slot_pool.available_slots().await;
                                 let can_try_folder_fixed_slot =
                                     needs_slot && is_folder_subtask && !is_backup;
-                                if needs_slot && !can_try_folder_fixed_slot && available_slots == 0 {
+                                if needs_slot && !can_try_folder_fixed_slot && available_slots == 0
+                                {
                                     if skipped_no_global_slot.contains(&id) {
-                                        waiting_queue.write().await.push_back(id);
+                                        Self::requeue_back_if_alive_static(
+                                            &waiting_queue,
+                                            &tasks,
+                                            id,
+                                        )
+                                        .await;
                                         break;
                                     }
                                     skipped_no_global_slot.insert(id.clone());
-                                    waiting_queue.write().await.push_back(id);
+                                    Self::requeue_back_if_alive_static(&waiting_queue, &tasks, id)
+                                        .await;
                                     continue;
                                 }
 
@@ -3080,16 +3682,23 @@ impl DownloadManager {
                                                 &folder_manager_arc_for_monitor,
                                                 monitor_group_id.as_deref(),
                                             )
-                                                .await
+                                            .await
                                         } else {
                                             TaskPriority::Normal
                                         };
 
                                         // 🔥 备份任务使用 allocate_backup_slot，其他任务使用带优先级的分配
                                         let slot_result = if is_backup {
-                                            task_slot_pool.allocate_backup_slot(&id).await.map(|sid| (sid, None))
+                                            task_slot_pool
+                                                .allocate_backup_slot(&id)
+                                                .await
+                                                .map(|sid| (sid, None))
                                         } else {
-                                            task_slot_pool.allocate_fixed_slot_with_priority(&id, false, priority).await
+                                            task_slot_pool
+                                                .allocate_fixed_slot_with_priority(
+                                                    &id, false, priority,
+                                                )
+                                                .await
                                         };
 
                                         if let Some((sid, preempted_task_id)) = slot_result {
@@ -3097,7 +3706,10 @@ impl DownloadManager {
                                             let mut t = task.lock().await;
                                             t.slot_id = Some(sid);
                                             t.is_borrowed_slot = false;
-                                            info!("后台监控：为任务 {} 分配槽位: {} (priority: {:?})", id, sid, priority);
+                                            info!(
+                                                "后台监控：为任务 {} 分配槽位: {} (priority: {:?})",
+                                                id, sid, priority
+                                            );
                                             drop(t); // 释放锁
 
                                             // 🔥 backup_slot / 普通全局 fixed slot 在 pool 中 owner=task_id，按 id touch
@@ -3106,19 +3718,36 @@ impl DownloadManager {
 
                                             // 🔥 处理被抢占的备份任务
                                             if let Some(preempted_id) = preempted_task_id {
-                                                info!("后台监控：任务 {} 抢占了备份任务 {} 的槽位", id, preempted_id);
+                                                info!(
+                                                    "后台监控：任务 {} 抢占了备份任务 {} 的槽位",
+                                                    id, preempted_id
+                                                );
                                                 // 暂停被抢占的任务并加入等待队列
                                                 Self::pause_and_requeue_preempted_task(
-                                                    &tasks, &cancellation_tokens, &waiting_queue, &preempted_id
-                                                ).await;
+                                                    &tasks,
+                                                    &cancellation_tokens,
+                                                    &waiting_queue,
+                                                    &preempted_id,
+                                                )
+                                                .await;
                                             }
                                         } else {
                                             // 分配失败，使用优先级方法放回队列
                                             // 用 debug 而非 warn：等待队列监控每秒都会重试排队中的
                                             // 任务，槽位满时这里必然每秒命中一次，warn 会把日志刷满、
                                             // 把真正的告警淹掉（folder_manager 侧同类消息已是 debug）。
-                                            debug!("后台监控：无法为任务 {} 分配槽位，放回等待队列", id);
-                                            Self::add_to_queue_by_priority(&waiting_queue, &tasks, &id, is_backup, is_folder_subtask).await;
+                                            debug!(
+                                                "后台监控：无法为任务 {} 分配槽位，放回等待队列",
+                                                id
+                                            );
+                                            Self::add_to_queue_by_priority(
+                                                &waiting_queue,
+                                                &tasks,
+                                                &id,
+                                                is_backup,
+                                                is_folder_subtask,
+                                            )
+                                            .await;
                                             break;
                                         }
                                     }
@@ -3129,6 +3758,21 @@ impl DownloadManager {
                                     .write()
                                     .await
                                     .insert(id.clone(), cancellation_token.clone());
+
+                                // 🔥 issue192：先登记令牌再复核删除意图。delete 若在复核之后才设置
+                                //    意图，其屏障必能读到并取消这枚令牌；若在之前，则这里回收刚分配的
+                                //    槽位与令牌，不启动。
+                                if Self::start_blocked_by_delete_static(&tasks, &id, &task).await {
+                                    Self::abandon_deleted_start_static(
+                                        &id,
+                                        monitor_group_id.as_deref(),
+                                        &cancellation_tokens,
+                                        &task_slot_pool,
+                                        &folder_manager_arc_for_monitor,
+                                    )
+                                    .await;
+                                    continue;
+                                }
 
                                 // 启动任务：与另一条等待队列链路共用同一份实现（见 spawn_started_task）
                                 Self::spawn_started_task(
@@ -3186,20 +3830,36 @@ impl DownloadManager {
             while let Some(task_id) = rx.recv().await {
                 info!("收到槽位超时释放通知，将任务设置为失败: {}", task_id);
 
-                const STALE_ERROR_MSG: &str =
-                    "槽位超时释放：任务长时间无进度更新，可能已卡住";
+                const STALE_ERROR_MSG: &str = "槽位超时释放：任务长时间无进度更新，可能已卡住";
 
                 // 更新任务状态为失败
                 let tasks_guard = tasks.read().await;
                 if let Some(task) = tasks_guard.get(&task_id) {
                     // 🔥 先在锁内读出后续要用到的字段，再尽快释放锁，避免发送通知时持锁过久
-                    let (group_id, fs_id, total_size, is_backup, task_owner_uid_raw) = {
+                    let stale_fields = {
                         let mut t = task.lock().await;
-                        t.status = crate::downloader::TaskStatus::Failed;
-                        t.error = Some(STALE_ERROR_MSG.to_string());
-                        // 🔥 清除已释放的槽位ID，避免重试时误以为还持有槽位
-                        t.slot_id = None;
-                        (t.group_id.clone(), t.fs_id, t.total_size, t.is_backup, t.owner_uid.raw())
+                        // 🔥 issue192：删除中的任务由删除流程接管，不翻 Failed、不落盘、不发事件
+                        if t.deletion_token.is_cancelled() {
+                            None
+                        } else {
+                            t.status = crate::downloader::TaskStatus::Failed;
+                            t.error = Some(STALE_ERROR_MSG.to_string());
+                            // 🔥 清除已释放的槽位ID，避免重试时误以为还持有槽位
+                            t.slot_id = None;
+                            Some((
+                                t.group_id.clone(),
+                                t.fs_id,
+                                t.total_size,
+                                t.is_backup,
+                                t.owner_uid.raw(),
+                            ))
+                        }
+                    };
+                    let Some((group_id, fs_id, total_size, is_backup, task_owner_uid_raw)) =
+                        stale_fields
+                    else {
+                        debug!("槽位超时释放：任务 {} 正在删除，交由删除流程处理", task_id);
+                        continue;
                     };
 
                     // 🔥 真正停掉下载 worker：先触发取消令牌终止当前分片循环，再让调度器
@@ -3258,7 +3918,10 @@ impl DownloadManager {
                             .await
                             .update_task_error(&task_id, STALE_ERROR_MSG.to_string())
                         {
-                            warn!("槽位超时：更新下载任务错误信息失败 (task_id={}): {}", task_id, e);
+                            warn!(
+                                "槽位超时：更新下载任务错误信息失败 (task_id={}): {}",
+                                task_id, e
+                            );
                         }
                     }
 
@@ -3342,7 +4005,8 @@ impl DownloadManager {
                                 }
                             };
                             if cooling {
-                                waiting_queue.write().await.push_back(id);
+                                Self::requeue_back_if_alive_static(&waiting_queue, &tasks, id)
+                                    .await;
                                 // 冷却任务放回队尾，跳出此轮触发
                                 break;
                             }
@@ -3354,6 +4018,11 @@ impl DownloadManager {
                                 // 文件夹固定槽位子任务（uses_folder_fixed_slot=true）不需要再申请槽位
                                 let (needs_slot, is_backup, is_folder_subtask, zero_delay_group_id) = {
                                     let t = task.lock().await;
+                                    // 🔥 issue192：删除中的任务出队后直接丢弃
+                                    if t.deletion_token.is_cancelled() {
+                                        debug!("等待队列中的任务 {} 正在删除，跳过", id);
+                                        continue;
+                                    }
                                     (
                                         t.slot_id.is_none() && !t.uses_folder_fixed_slot,
                                         t.is_backup,
@@ -3371,13 +4040,20 @@ impl DownloadManager {
                                 let available_slots = task_slot_pool.available_slots().await;
                                 let can_try_folder_fixed_slot =
                                     needs_slot && is_folder_subtask && !is_backup;
-                                if needs_slot && !can_try_folder_fixed_slot && available_slots == 0 {
+                                if needs_slot && !can_try_folder_fixed_slot && available_slots == 0
+                                {
                                     if skipped_no_global_slot.contains(&id) {
-                                        waiting_queue.write().await.push_back(id);
+                                        Self::requeue_back_if_alive_static(
+                                            &waiting_queue,
+                                            &tasks,
+                                            id,
+                                        )
+                                        .await;
                                         break;
                                     }
                                     skipped_no_global_slot.insert(id.clone());
-                                    waiting_queue.write().await.push_back(id);
+                                    Self::requeue_back_if_alive_static(&waiting_queue, &tasks, id)
+                                        .await;
                                     continue;
                                 }
 
@@ -3427,16 +4103,23 @@ impl DownloadManager {
                                                 &folder_manager_arc_for_trigger,
                                                 zero_delay_group_id.as_deref(),
                                             )
-                                                .await
+                                            .await
                                         } else {
                                             TaskPriority::Normal
                                         };
 
                                         // 🔥 备份任务使用 allocate_backup_slot，其他任务使用带优先级的分配
                                         let slot_result = if is_backup {
-                                            task_slot_pool.allocate_backup_slot(&id).await.map(|sid| (sid, None))
+                                            task_slot_pool
+                                                .allocate_backup_slot(&id)
+                                                .await
+                                                .map(|sid| (sid, None))
                                         } else {
-                                            task_slot_pool.allocate_fixed_slot_with_priority(&id, false, priority).await
+                                            task_slot_pool
+                                                .allocate_fixed_slot_with_priority(
+                                                    &id, false, priority,
+                                                )
+                                                .await
                                         };
 
                                         if let Some((sid, preempted_task_id)) = slot_result {
@@ -3453,16 +4136,33 @@ impl DownloadManager {
 
                                             // 🔥 处理被抢占的备份任务
                                             if let Some(preempted_id) = preempted_task_id {
-                                                info!("0延迟启动：任务 {} 抢占了备份任务 {} 的槽位", id, preempted_id);
+                                                info!(
+                                                    "0延迟启动：任务 {} 抢占了备份任务 {} 的槽位",
+                                                    id, preempted_id
+                                                );
                                                 // 暂停被抢占的任务并加入等待队列
                                                 Self::pause_and_requeue_preempted_task(
-                                                    &tasks, &cancellation_tokens, &waiting_queue, &preempted_id
-                                                ).await;
+                                                    &tasks,
+                                                    &cancellation_tokens,
+                                                    &waiting_queue,
+                                                    &preempted_id,
+                                                )
+                                                .await;
                                             }
                                         } else {
                                             // 分配失败，使用优先级方法放回队列
-                                            warn!("0延迟启动：无法为任务 {} 分配槽位，放回等待队列", id);
-                                            Self::add_to_queue_by_priority(&waiting_queue, &tasks, &id, is_backup, is_folder_subtask).await;
+                                            warn!(
+                                                "0延迟启动：无法为任务 {} 分配槽位，放回等待队列",
+                                                id
+                                            );
+                                            Self::add_to_queue_by_priority(
+                                                &waiting_queue,
+                                                &tasks,
+                                                &id,
+                                                is_backup,
+                                                is_folder_subtask,
+                                            )
+                                            .await;
                                             break;
                                         }
                                     }
@@ -3474,6 +4174,21 @@ impl DownloadManager {
                                     .write()
                                     .await
                                     .insert(id.clone(), cancellation_token.clone());
+
+                                // 🔥 issue192：先登记令牌再复核删除意图。delete 若在复核之后才设置
+                                //    意图，其屏障必能读到并取消这枚令牌；若在之前，则这里回收刚分配的
+                                //    槽位与令牌，不启动。
+                                if Self::start_blocked_by_delete_static(&tasks, &id, &task).await {
+                                    Self::abandon_deleted_start_static(
+                                        &id,
+                                        zero_delay_group_id.as_deref(),
+                                        &cancellation_tokens,
+                                        &task_slot_pool,
+                                        &folder_manager_arc_for_trigger,
+                                    )
+                                    .await;
+                                    continue;
+                                }
 
                                 // 启动任务：与另一条等待队列链路共用同一份实现（见 spawn_started_task）
                                 Self::spawn_started_task(
@@ -3517,6 +4232,9 @@ impl DownloadManager {
             .context("任务不存在")?;
 
         let mut t = task.lock().await;
+        if t.deletion_token.is_cancelled() {
+            anyhow::bail!("任务正在删除");
+        }
         let group_id = t.group_id.clone();
         let is_backup = t.is_backup;
         // 从 task 取真实 owner_uid（共享 manager 下 self.owner_uid 不可靠）
@@ -3576,7 +4294,7 @@ impl DownloadManager {
             is_borrowed,
             uses_folder_fixed_slot,
         )
-            .await;
+        .await;
 
         // 🔥 问题2修复：先持久化状态，再发送事件
         // 确保前端收到消息时，状态已经保存到磁盘（与 pause_folder 保持一致）
@@ -3606,7 +4324,7 @@ impl DownloadManager {
 
             owner_uid: Some(task_owner_uid_raw),
         })
-            .await;
+        .await;
 
         // 🔥 发送暂停事件
         self.publish_event(DownloadEvent::Paused {
@@ -3616,11 +4334,11 @@ impl DownloadManager {
 
             owner_uid: Some(task_owner_uid_raw),
         })
-            .await;
+        .await;
 
         // 🔥 如果是备份任务，发送状态变更通知和暂停通知到 AutoBackupManager
         if is_backup {
-            use crate::autobackup::events::{TransferTaskType, TransferTaskStatus};
+            use crate::autobackup::events::{TransferTaskStatus, TransferTaskType};
             let tx_guard = self.backup_notification_tx.read().await;
             if let Some(tx) = tx_guard.as_ref() {
                 // 🔥 问题1修复：发送 StatusChanged 通知（Transferring -> Paused）
@@ -3634,7 +4352,10 @@ impl DownloadManager {
                 if let Err(e) = tx.send(status_notification) {
                     warn!("发送备份任务状态变更通知失败: {}", e);
                 } else {
-                    info!("已发送备份任务状态变更通知: {} (Transferring -> Paused)", task_id);
+                    info!(
+                        "已发送备份任务状态变更通知: {} (Transferring -> Paused)",
+                        task_id
+                    );
                 }
 
                 // 发送 Paused 通知
@@ -3661,7 +4382,8 @@ impl DownloadManager {
     /// - `is_backup`: 是否为备份任务
     async fn add_to_waiting_queue_by_priority(&self, task_id: &str, is_backup: bool) {
         // 委托给完整版方法，非备份任务默认为普通任务（非文件夹子任务）
-        self.add_to_waiting_queue_with_task_type(task_id, is_backup, false).await;
+        self.add_to_waiting_queue_with_task_type(task_id, is_backup, false)
+            .await;
     }
 
     /// 🔥 将被抢占的备份任务加入等待队列末尾
@@ -3686,10 +4408,17 @@ impl DownloadManager {
                 }
             };
             let mut t = task.lock().await;
+            // 🔥 issue192：删除中的任务不再翻回 Pending / 入队
+            if t.deletion_token.is_cancelled() {
+                debug!("被抢占任务 {} 正在删除，跳过重新入队", task_id);
+                return;
+            }
             // 只有 Paused 状态的任务才需要转换为 Pending
             if t.status == TaskStatus::Paused {
                 t.status = TaskStatus::Pending;
                 info!("被抢占的备份任务 {} 状态已从 Paused 改为 Pending", task_id);
+                // 🔥 issue192：Paused → Pending 重新进入活跃集合（与 pause_preempted_task 的 -1 配对）
+                self.inc_active();
             }
             // 🔥 进入等待队列即不再产生流量，速度必须归零。
             // 否则 `speed` 会一直保留被抢占那一刻的瞬时值，被上层的速度聚合
@@ -3724,11 +4453,11 @@ impl DownloadManager {
 
             owner_uid: Some(task_owner_uid_raw),
         })
-            .await;
+        .await;
 
         // 🔥 如果是备份任务，发送状态变更通知到 AutoBackupManager
         if is_backup {
-            use crate::autobackup::events::{TransferTaskType, TransferTaskStatus};
+            use crate::autobackup::events::{TransferTaskStatus, TransferTaskType};
             let tx_guard = self.backup_notification_tx.read().await;
             if let Some(tx) = tx_guard.as_ref() {
                 let notification = BackupTransferNotification::StatusChanged {
@@ -3740,13 +4469,17 @@ impl DownloadManager {
                 if let Err(e) = tx.send(notification) {
                     warn!("发送备份任务等待状态通知失败: {}", e);
                 } else {
-                    info!("已发送备份任务等待状态通知: {} (Paused -> Pending)", task_id);
+                    info!(
+                        "已发送备份任务等待状态通知: {} (Paused -> Pending)",
+                        task_id
+                    );
                 }
             }
         }
 
         // 将任务加入等待队列
-        self.add_to_waiting_queue_with_task_type(task_id, true, false).await;
+        self.add_to_waiting_queue_with_task_type(task_id, true, false)
+            .await;
         info!("被抢占的备份任务 {} 已加入等待队列末尾", task_id);
     }
 
@@ -3761,10 +4494,19 @@ impl DownloadManager {
         is_folder_subtask: bool,
     ) {
         let mut queue = waiting_queue.write().await;
+        // 🔥 issue192：受删除保护的入队（见 queue_admits_locked）
+        if !Self::queue_admits_locked(&*tasks.read().await, task_id) {
+            debug!("任务 {} 已删除或正在删除，拒绝加入等待队列", task_id);
+            return;
+        }
 
         if is_backup {
             queue.push_back(task_id.to_string());
-            info!("备份任务 {} 加入等待队列末尾 (队列长度: {})", task_id, queue.len());
+            info!(
+                "备份任务 {} 加入等待队列末尾 (队列长度: {})",
+                task_id,
+                queue.len()
+            );
         } else if is_folder_subtask {
             // 文件夹子任务：插入到备份任务之前
             let insert_pos = {
@@ -3785,10 +4527,19 @@ impl DownloadManager {
 
             if let Some(pos) = insert_pos {
                 queue.insert(pos, task_id.to_string());
-                info!("文件夹子任务 {} 插入到等待队列位置 {} (队列长度: {})", task_id, pos, queue.len());
+                info!(
+                    "文件夹子任务 {} 插入到等待队列位置 {} (队列长度: {})",
+                    task_id,
+                    pos,
+                    queue.len()
+                );
             } else {
                 queue.push_back(task_id.to_string());
-                info!("文件夹子任务 {} 加入等待队列末尾 (队列长度: {})", task_id, queue.len());
+                info!(
+                    "文件夹子任务 {} 加入等待队列末尾 (队列长度: {})",
+                    task_id,
+                    queue.len()
+                );
             }
         } else {
             // 普通任务：插入到文件夹子任务和备份任务之前
@@ -3810,10 +4561,19 @@ impl DownloadManager {
 
             if let Some(pos) = insert_pos {
                 queue.insert(pos, task_id.to_string());
-                info!("普通任务 {} 插入到等待队列位置 {} (队列长度: {})", task_id, pos, queue.len());
+                info!(
+                    "普通任务 {} 插入到等待队列位置 {} (队列长度: {})",
+                    task_id,
+                    pos,
+                    queue.len()
+                );
             } else {
                 queue.push_back(task_id.to_string());
-                info!("普通任务 {} 加入等待队列末尾 (队列长度: {})", task_id, queue.len());
+                info!(
+                    "普通任务 {} 加入等待队列末尾 (队列长度: {})",
+                    task_id,
+                    queue.len()
+                );
             }
         }
     }
@@ -3837,9 +4597,11 @@ impl DownloadManager {
         let task = tasks.read().await.get(preempted_id).cloned();
         if let Some(task) = task {
             // 更新任务状态：Downloading -> Paused -> Pending
-            {
+            let deleting = {
                 let mut t = task.lock().await;
-                if t.status == TaskStatus::Downloading {
+                let deleting = t.deletion_token.is_cancelled();
+                // 🔥 issue192：删除中的任务不翻回 Pending、不重新入队（仍需停掉其 worker）
+                if !deleting && t.status == TaskStatus::Downloading {
                     // 🔥 问题2/3修复：直接将状态改为 Pending（跳过 Paused 中间状态）
                     // 因为被抢占的任务会立即加入等待队列，应该是 Pending 状态
                     t.status = TaskStatus::Pending;
@@ -3848,11 +4610,15 @@ impl DownloadManager {
                     t.is_borrowed_slot = false;
                     info!("被抢占的备份任务 {} 状态已改为 Pending", preempted_id);
                 }
-            }
+                deleting
+            };
 
             // 取消任务的取消令牌
             if let Some(token) = cancellation_tokens.write().await.remove(preempted_id) {
                 token.cancel();
+            }
+            if deleting {
+                return;
             }
 
             // 将被抢占的任务加入等待队列末尾（备份任务优先级最低）
@@ -3871,13 +4637,27 @@ impl DownloadManager {
     /// - `task_id`: 任务ID
     /// - `is_backup`: 是否为备份任务
     /// - `is_folder_subtask`: 是否为文件夹子任务
-    async fn add_to_waiting_queue_with_task_type(&self, task_id: &str, is_backup: bool, is_folder_subtask: bool) {
+    async fn add_to_waiting_queue_with_task_type(
+        &self,
+        task_id: &str,
+        is_backup: bool,
+        is_folder_subtask: bool,
+    ) {
         let mut queue = self.waiting_queue.write().await;
+        // 🔥 issue192：受删除保护的入队（见 queue_admits_locked）
+        if !Self::queue_admits_locked(&*self.tasks.read().await, task_id) {
+            debug!("任务 {} 已删除或正在删除，拒绝加入等待队列", task_id);
+            return;
+        }
 
         if is_backup {
             // 备份任务：直接加入队列末尾
             queue.push_back(task_id.to_string());
-            info!("备份任务 {} 加入等待队列末尾 (队列长度: {})", task_id, queue.len());
+            info!(
+                "备份任务 {} 加入等待队列末尾 (队列长度: {})",
+                task_id,
+                queue.len()
+            );
         } else if is_folder_subtask {
             // 文件夹子任务：插入到备份任务之前，但在普通任务之后
             // 找到第一个备份任务或文件夹子任务的位置
@@ -3900,11 +4680,20 @@ impl DownloadManager {
             if let Some(pos) = insert_pos {
                 // 插入到第一个备份任务之前
                 queue.insert(pos, task_id.to_string());
-                info!("文件夹子任务 {} 插入到等待队列位置 {} (在备份任务之前, 队列长度: {})", task_id, pos, queue.len());
+                info!(
+                    "文件夹子任务 {} 插入到等待队列位置 {} (在备份任务之前, 队列长度: {})",
+                    task_id,
+                    pos,
+                    queue.len()
+                );
             } else {
                 // 没有备份任务，加入队列末尾
                 queue.push_back(task_id.to_string());
-                info!("文件夹子任务 {} 加入等待队列末尾 (无备份任务, 队列长度: {})", task_id, queue.len());
+                info!(
+                    "文件夹子任务 {} 加入等待队列末尾 (无备份任务, 队列长度: {})",
+                    task_id,
+                    queue.len()
+                );
             }
         } else {
             // 普通任务：插入到所有文件夹子任务和备份任务之前
@@ -3929,11 +4718,20 @@ impl DownloadManager {
             if let Some(pos) = insert_pos {
                 // 插入到第一个文件夹子任务或备份任务之前
                 queue.insert(pos, task_id.to_string());
-                info!("普通任务 {} 插入到等待队列位置 {} (在文件夹子任务/备份任务之前, 队列长度: {})", task_id, pos, queue.len());
+                info!(
+                    "普通任务 {} 插入到等待队列位置 {} (在文件夹子任务/备份任务之前, 队列长度: {})",
+                    task_id,
+                    pos,
+                    queue.len()
+                );
             } else {
                 // 没有文件夹子任务和备份任务，加入队列末尾
                 queue.push_back(task_id.to_string());
-                info!("普通任务 {} 加入等待队列末尾 (无低优先级任务, 队列长度: {})", task_id, queue.len());
+                info!(
+                    "普通任务 {} 加入等待队列末尾 (无低优先级任务, 队列长度: {})",
+                    task_id,
+                    queue.len()
+                );
             }
         }
     }
@@ -3964,7 +4762,8 @@ impl DownloadManager {
             if removed > 0 {
                 info!(
                     "从下载等待队列移除了 {} 个任务 (队列剩余: {})",
-                    removed, queue.len()
+                    removed,
+                    queue.len()
                 );
             }
         }
@@ -3975,7 +4774,8 @@ impl DownloadManager {
             if let Some(task_arc) = tasks.get(task_id) {
                 let mut task = task_arc.lock().await;
                 // 只暂停 Pending 状态的任务（等待队列中的任务应该是 Pending 状态）
-                if task.status == TaskStatus::Pending {
+                // 🔥 issue192：删除中的任务不翻 Paused（否则批删逐个删除时按 Paused 漏 -1）
+                if task.status == TaskStatus::Pending && !task.deletion_token.is_cancelled() {
                     let old_status = format!("{:?}", task.status).to_lowercase();
                     let group_id = task.group_id.clone();
                     let is_backup = task.is_backup;
@@ -4002,7 +4802,7 @@ impl DownloadManager {
 
                         owner_uid: Some(task_owner_uid_raw),
                     })
-                        .await;
+                    .await;
 
                     // 发送暂停事件
                     self.publish_event(DownloadEvent::Paused {
@@ -4012,7 +4812,7 @@ impl DownloadManager {
 
                         owner_uid: Some(task_owner_uid_raw),
                     })
-                        .await;
+                    .await;
 
                     // 🔥 备份任务：补送 BackupTransferNotification
                     //    publish_event 对备份任务直接跳过；这里需要单独通知 AutoBackupManager，
@@ -4146,8 +4946,16 @@ impl DownloadManager {
         // 取真实 owner_uid
         let (group_id, is_backup, task_owner_uid_raw) = {
             let mut t = task.lock().await;
+            // 🔥 issue192：删除中的任务由删除流程接管（状态/计数/持久化/事件），这里不再翻 Paused
+            if t.deletion_token.is_cancelled() {
+                debug!("被抢占任务 {} 正在删除，跳过暂停", task_id);
+                return;
+            }
             if t.status != TaskStatus::Downloading {
-                warn!("暂停被抢占任务失败：任务 {} 不在下载中，当前状态: {:?}", task_id, t.status);
+                warn!(
+                    "暂停被抢占任务失败：任务 {} 不在下载中，当前状态: {:?}",
+                    task_id, t.status
+                );
                 return;
             }
             let group_id = t.group_id.clone();
@@ -4159,6 +4967,11 @@ impl DownloadManager {
             t.is_borrowed_slot = false;
             (group_id, is_backup, task_owner_uid_raw)
         };
+        // 🔥 issue192：Downloading → Paused 即离开活跃集合，在本步自行 -1；
+        //    随后 add_preempted_backup_to_queue 的 Paused → Pending 再 +1。
+        //    两步各自自洽：若 delete 恰好插在两步之间（后一步被删除拦截），
+        //    任务停在 Paused、计数已 -1，delete 按 Paused 不再扣减，不泄漏。
+        self.dec_active();
 
         // 从调度器取消任务
         self.chunk_scheduler.cancel_task(task_id).await;
@@ -4191,7 +5004,7 @@ impl DownloadManager {
 
             owner_uid: Some(task_owner_uid_raw),
         })
-            .await;
+        .await;
 
         // 🔥 发送暂停事件
         self.publish_event(DownloadEvent::Paused {
@@ -4201,7 +5014,7 @@ impl DownloadManager {
 
             owner_uid: Some(task_owner_uid_raw),
         })
-            .await;
+        .await;
 
         // 🔥 如果是备份任务，发送状态变更通知到 AutoBackupManager
         if is_backup {
@@ -4255,6 +5068,9 @@ impl DownloadManager {
 
         {
             let mut t = task.lock().await;
+            if t.deletion_token.is_cancelled() {
+                anyhow::bail!("任务正在删除");
+            }
             match t.status {
                 TaskStatus::Paused => {
                     old_status = "paused".to_string();
@@ -4298,7 +5114,7 @@ impl DownloadManager {
 
             owner_uid: Some(task_owner_uid_raw),
         })
-            .await;
+        .await;
 
         // 🔥 发送恢复事件
         self.publish_event(DownloadEvent::Resumed {
@@ -4308,7 +5124,7 @@ impl DownloadManager {
 
             owner_uid: Some(task_owner_uid_raw),
         })
-            .await;
+        .await;
 
         // 🔥 如果是备份任务，发送恢复通知到 AutoBackupManager
         if is_backup {
@@ -4368,29 +5184,35 @@ impl DownloadManager {
                     }
                     // 🔥 backup slot owner=task_id，按 task_id touch
                     self.task_slot_pool.touch_slot(task_id).await;
-                    info!("恢复备份任务 {} 获得任务位: slot_id={}，已刷新槽位时间戳", task_id, slot_id);
+                    info!(
+                        "恢复备份任务 {} 获得任务位: slot_id={}，已刷新槽位时间戳",
+                        task_id, slot_id
+                    );
                 } else {
                     // 备份任务无可用槽位，加入等待队列末尾
-                    self.add_to_waiting_queue_with_task_type(task_id, true, false).await;
+                    self.add_to_waiting_queue_with_task_type(task_id, true, false)
+                        .await;
                     info!("恢复备份任务 {} 无可用槽位，加入等待队列末尾", task_id);
                     return Ok(());
                 }
             } else {
                 // 🔥 非备份任务：文件夹子任务的优先级跟随所属文件夹
                 let priority = if is_folder_subtask {
-                    folder_subtask_slot_priority(
-                        &self.folder_manager,
-                        resume_group_id.as_deref(),
-                    )
+                    folder_subtask_slot_priority(&self.folder_manager, resume_group_id.as_deref())
                         .await
                 } else {
                     TaskPriority::Normal
                 };
-                let task_type_str = if is_folder_subtask { "文件夹子任务" } else { "普通任务" };
+                let task_type_str = if is_folder_subtask {
+                    "文件夹子任务"
+                } else {
+                    "普通任务"
+                };
 
-                let result = self.task_slot_pool.allocate_fixed_slot_with_priority(
-                    task_id, false, priority
-                ).await;
+                let result = self
+                    .task_slot_pool
+                    .allocate_fixed_slot_with_priority(task_id, false, priority)
+                    .await;
 
                 match result {
                     Some((slot_id, preempted_task_id)) => {
@@ -4405,10 +5227,16 @@ impl DownloadManager {
 
                         // 处理被抢占的备份任务
                         if let Some(preempted_id) = preempted_task_id {
-                            info!("恢复{} {} 抢占了槽位持有者 {}: slot_id={}，已刷新槽位时间戳", task_type_str, task_id, preempted_id, slot_id);
+                            info!(
+                                "恢复{} {} 抢占了槽位持有者 {}: slot_id={}，已刷新槽位时间戳",
+                                task_type_str, task_id, preempted_id, slot_id
+                            );
                             self.handle_preempted_slot_owner(&preempted_id).await;
                         } else {
-                            info!("恢复{} {} 获得任务位: slot_id={}，已刷新槽位时间戳", task_type_str, task_id, slot_id);
+                            info!(
+                                "恢复{} {} 获得任务位: slot_id={}，已刷新槽位时间戳",
+                                task_type_str, task_id, slot_id
+                            );
                         }
                     }
                     None => {
@@ -4420,15 +5248,27 @@ impl DownloadManager {
 
                         if let Some(fm) = folder_manager {
                             // 检查是否有借调槽位可回收
-                            if self.task_slot_pool.find_folder_with_borrowed_slots().await.is_some() {
-                                info!("恢复{} {} 无可用槽位，尝试回收文件夹借调槽位", task_type_str, task_id);
+                            if self
+                                .task_slot_pool
+                                .find_folder_with_borrowed_slots()
+                                .await
+                                .is_some()
+                            {
+                                info!(
+                                    "恢复{} {} 无可用槽位，尝试回收文件夹借调槽位",
+                                    task_type_str, task_id
+                                );
 
                                 // 尝试回收一个借调槽位（按当前 manager 的 owner_uid 过滤）
-                                if let Some(reclaimed_slot_id) = fm.reclaim_borrowed_slot_for_owner(self.owner_uid()).await {
+                                if let Some(reclaimed_slot_id) =
+                                    fm.reclaim_borrowed_slot_for_owner(self.owner_uid()).await
+                                {
                                     // 回收成功，分配槽位给恢复的任务（使用正确的优先级）
-                                    if let Some((slot_id, preempted_task_id)) = self.task_slot_pool.allocate_fixed_slot_with_priority(
-                                        task_id, false, priority
-                                    ).await {
+                                    if let Some((slot_id, preempted_task_id)) = self
+                                        .task_slot_pool
+                                        .allocate_fixed_slot_with_priority(task_id, false, priority)
+                                        .await
+                                    {
                                         {
                                             let mut t = task.lock().await;
                                             t.slot_id = Some(slot_id);
@@ -4445,18 +5285,36 @@ impl DownloadManager {
                                         }
                                     } else {
                                         warn!("回收借调槽位成功但重新分配失败，恢复{} {} 加入等待队列", task_type_str, task_id);
-                                        self.add_to_waiting_queue_with_task_type(task_id, false, is_folder_subtask).await;
+                                        self.add_to_waiting_queue_with_task_type(
+                                            task_id,
+                                            false,
+                                            is_folder_subtask,
+                                        )
+                                        .await;
                                         return Ok(());
                                     }
                                 } else {
                                     // 回收失败，加入等待队列
-                                    info!("回收借调槽位失败，恢复{} {} 加入等待队列", task_type_str, task_id);
-                                    self.add_to_waiting_queue_with_task_type(task_id, false, is_folder_subtask).await;
+                                    info!(
+                                        "回收借调槽位失败，恢复{} {} 加入等待队列",
+                                        task_type_str, task_id
+                                    );
+                                    self.add_to_waiting_queue_with_task_type(
+                                        task_id,
+                                        false,
+                                        is_folder_subtask,
+                                    )
+                                    .await;
                                     return Ok(());
                                 }
                             } else {
                                 // 没有借调槽位可回收，加入等待队列
-                                self.add_to_waiting_queue_with_task_type(task_id, false, is_folder_subtask).await;
+                                self.add_to_waiting_queue_with_task_type(
+                                    task_id,
+                                    false,
+                                    is_folder_subtask,
+                                )
+                                .await;
                                 info!(
                                     "恢复{} {} 无可用槽位且无借调槽位可回收，加入等待队列",
                                     task_type_str, task_id
@@ -4465,13 +5323,23 @@ impl DownloadManager {
                             }
                         } else {
                             // 无文件夹管理器，加入等待队列
-                            self.add_to_waiting_queue_with_task_type(task_id, false, is_folder_subtask).await;
+                            self.add_to_waiting_queue_with_task_type(
+                                task_id,
+                                false,
+                                is_folder_subtask,
+                            )
+                            .await;
                             info!("恢复{} {} 无可用槽位，加入等待队列", task_type_str, task_id);
                             return Ok(());
                         }
                     }
                 }
             }
+        }
+
+        // 🔥 issue192：分配槽位期间 delete 可能已完成；命中则回收刚分配的槽位，不启动
+        if self.abandon_start_if_deleted(task_id, &task).await {
+            return Ok(());
         }
 
         // 有槽位，立即启动
@@ -4508,6 +5376,9 @@ impl DownloadManager {
         // 检查任务状态并将 Paused 改回 Pending
         {
             let mut t = task.lock().await;
+            if t.deletion_token.is_cancelled() {
+                anyhow::bail!("任务正在删除");
+            }
             if t.status != TaskStatus::Paused {
                 anyhow::bail!("任务未暂停，无法重新入队，当前状态: {:?}", t.status);
             }
@@ -4531,7 +5402,10 @@ impl DownloadManager {
             t.is_borrowed_slot = false;
         }
 
-        info!("重新入队暂停任务: {} (group: {:?}, is_backup: {}), 已清除槽位信息", task_id, group_id, is_backup);
+        info!(
+            "重新入队暂停任务: {} (group: {:?}, is_backup: {}), 已清除槽位信息",
+            task_id, group_id, is_backup
+        );
 
         // 🔥 活跃计数 +1（Paused → Pending）
         self.inc_active();
@@ -4540,7 +5414,8 @@ impl DownloadManager {
         // 备份任务加入队列末尾，非备份任务根据是否为文件夹子任务决定位置
         let is_folder_subtask = group_id.is_some();
         drop(task); // 释放任务锁，避免死锁
-        self.add_to_waiting_queue_with_task_type(task_id, is_backup, is_folder_subtask).await;
+        self.add_to_waiting_queue_with_task_type(task_id, is_backup, is_folder_subtask)
+            .await;
 
         // 🔥 发送状态变更事件
         self.publish_event(DownloadEvent::StatusChanged {
@@ -4553,7 +5428,7 @@ impl DownloadManager {
 
             owner_uid: Some(task_owner_uid_raw),
         })
-            .await;
+        .await;
 
         Ok(())
     }
@@ -4573,7 +5448,10 @@ impl DownloadManager {
             let tasks = self.tasks.read().await;
             if let Some(task) = tasks.get(task_id) {
                 let mut t = task.lock().await;
-                if t.status == TaskStatus::Downloading || t.status == TaskStatus::Pending {
+                // 🔥 issue192：删除中的任务由删除流程按入口快照统一 -1，这里不得再翻 Paused / -1
+                if t.deletion_token.is_cancelled() {
+                    false
+                } else if t.status == TaskStatus::Downloading || t.status == TaskStatus::Pending {
                     t.mark_paused(); // 立即标记为暂停
                     info!("任务 {} 状态已更新为 Paused（取消中）", task_id);
                     true
@@ -4609,7 +5487,8 @@ impl DownloadManager {
         let (group_id, is_backup, was_active, task_owner_uid_raw) = {
             let tasks = self.tasks.read().await;
             if let Some(task_arc) = tasks.get(task_id) {
-                let t = task_arc.lock().await;
+                let mut t = task_arc.lock().await;
+                t.request_delete();
                 let active = matches!(
                     t.status,
                     TaskStatus::Pending | TaskStatus::Downloading | TaskStatus::Decrypting
@@ -4622,10 +5501,13 @@ impl DownloadManager {
                     if let Some(metadata) = pm_guard.get_history_task(task_id) {
                         // 历史/元数据中的 owner_uid 也优先使用，缺失时退到 self.owner_uid（兼容旧数据）
                         // 注：metadata.owner_uid 是 Option<u64>（持久化层），无需 .raw()
-                        let owner_raw = metadata
-                            .owner_uid
-                            .unwrap_or_else(|| self.owner_uid.raw());
-                        (metadata.group_id.clone(), metadata.is_backup, false, owner_raw)
+                        let owner_raw = metadata.owner_uid.unwrap_or_else(|| self.owner_uid.raw());
+                        (
+                            metadata.group_id.clone(),
+                            metadata.is_backup,
+                            false,
+                            owner_raw,
+                        )
                     } else {
                         (None, false, false, self.owner_uid.raw())
                     }
@@ -4641,21 +5523,7 @@ impl DownloadManager {
             queue.retain(|id| id != task_id);
         }
 
-        // 从调度器取消任务（已注册的任务）
-        self.chunk_scheduler.cancel_task(task_id).await;
-
-        // 先触发取消令牌（通知正在探测的任务停止），再移除
-        // 注意：必须先 cancel 再 remove，否则探测中的任务检测不到取消
-        {
-            let tokens = self.cancellation_tokens.read().await;
-            if let Some(token) = tokens.get(task_id) {
-                token.cancel();
-            }
-        }
-        self.cancellation_tokens.write().await.remove(task_id);
-
-        // 等待一小段时间让下载任务有机会清理
-        tokio::time::sleep(tokio::time::Duration::from_millis(100)).await;
+        self.stop_task_before_delete(task_id).await;
 
         // 🔥 释放任务槽位（在移除任务前获取槽位信息，覆盖三种持有方式：
         //    普通固定位 / 文件夹借调位 / 文件夹固定位直持有）
@@ -4678,12 +5546,17 @@ impl DownloadManager {
             is_borrowed,
             uses_folder_fixed_slot,
         )
-            .await;
+        .await;
 
         // 读取任务（内存或历史）
         let removed_task = self.tasks.write().await.remove(task_id);
+        // 🔥 issue192：移出 tasks 表之后做最终清扫（队列 / 令牌 / 按 id 的槽位）
+        self.final_delete_sweep(task_id, group_id.as_deref()).await;
         let mut local_path = None;
         let mut status_completed = None;
+        let mut has_resume_progress = false;
+        // 只能从持久化记录找到任务时不认领加密中间文件（元数据不带加密标记）：宁可少删
+        let mut owns_intermediate = false;
 
         // 🔥 活跃计数 -1（删除活跃任务）
         if was_active && removed_task.is_some() {
@@ -4693,7 +5566,9 @@ impl DownloadManager {
         if let Some(task) = removed_task {
             let t = task.lock().await;
             local_path = Some(t.local_path.clone());
-            status_completed = Some(t.status == TaskStatus::Completed);
+            status_completed = Some(task_output_completed(&t));
+            has_resume_progress = t.downloaded_size > 0;
+            owns_intermediate = owns_encrypted_intermediate(&t);
             info!("删除下载任务（内存中）: {}", task_id);
             drop(t);
         } else {
@@ -4731,35 +5606,23 @@ impl DownloadManager {
             }
         }
 
-        // 决定是否删除本地文件
-        // 1. 对于未完成的任务（包括无法确认状态的情况），自动删除临时文件
-        // 2. 对于已完成的任务，根据 delete_file 参数决定
-        let should_delete = match status_completed {
-            Some(true) => delete_file,
-            Some(false) => true,
-            None => delete_file,
-        };
-
+        // 任务已移出任务表：文件删除失败也要继续清理持久化、发删除事件，
+        // 否则重启后任务会从 WAL/元数据复活，前端与备份状态机也会失步。错误留到最后返回。
+        let mut file_cleanup_result = Ok(());
         if let Some(path) = local_path {
-            if should_delete && path.exists() {
-                tokio::fs::remove_file(&path)
-                    .await
-                    .context("删除本地文件失败")?;
-                info!("已删除本地文件: {:?}", path);
-            }
-
-            // 同时清理可能残留的 .downloading 临时文件
-            let temp_path = PathBuf::from(format!(
-                "{}{}",
-                path.display(),
-                crate::downloader::engine::DOWNLOADING_EXTENSION
-            ));
-            if temp_path.exists() {
-                if let Err(e) = tokio::fs::remove_file(&temp_path).await {
-                    warn!("清理 .downloading 临时文件失败: {:?} - {}", temp_path, e);
-                } else {
-                    info!("已清理 .downloading 临时文件: {:?}", temp_path);
-                }
+            let has_resume_progress =
+                has_resume_progress || self.has_persisted_progress(task_id).await;
+            file_cleanup_result = cleanup_deleted_task_files(
+                task_id,
+                &path,
+                status_completed,
+                has_resume_progress,
+                delete_file,
+                owns_intermediate,
+            )
+            .await;
+            if let Err(ref e) = file_cleanup_result {
+                warn!("删除任务 {} 时清理本地文件失败: {:#}", task_id, e);
             }
         }
 
@@ -4778,7 +5641,7 @@ impl DownloadManager {
 
             owner_uid: Some(task_owner_uid_raw),
         })
-            .await;
+        .await;
 
         // 🔥 备份任务：补送 BackupTransferNotification::Deleted
         //    publish_event 对备份任务直接跳过，不补发 AutoBackupManager 看不到下载任务已删除，
@@ -4808,16 +5671,20 @@ impl DownloadManager {
         // 尝试启动等待队列中的任务
         self.try_start_waiting_tasks().await;
 
-        Ok(())
+        file_cleanup_result.context("任务已删除，但本地文件删除失败")
     }
 
     /// 批量删除下载任务（用于自动备份取消等场景）
     ///
     /// 与逐个调用 delete_task 相比，此方法：
     /// - 一次性清理 waiting_queue（O(n) 而非 O(n²)）
-    /// - 跳过每个任务的 100ms sleep
+    /// - 批量发出取消，再逐个等待退出（不使用固定延时）
     /// - 仅在所有任务删除完成后调用一次 try_start_waiting_tasks
-    pub async fn batch_delete_tasks(&self, task_ids: &[String], delete_file: bool) -> (usize, usize) {
+    pub async fn batch_delete_tasks(
+        &self,
+        task_ids: &[String],
+        delete_file: bool,
+    ) -> (usize, usize) {
         if task_ids.is_empty() {
             return (0, 0);
         }
@@ -4830,6 +5697,15 @@ impl DownloadManager {
             queue.retain(|id| !id_set.contains(id.as_str()));
         }
 
+        // Invalidate ALL finalizers before waiting on the first task. Preserve
+        // status so each internal delete still owns its original active count.
+        for task_id in task_ids {
+            let task = self.tasks.read().await.get(task_id).cloned();
+            if let Some(task) = task {
+                task.lock().await.request_delete();
+            }
+        }
+
         // 2. 批量取消所有任务的 cancellation token
         {
             let tokens = self.cancellation_tokens.read().await;
@@ -4837,17 +5713,6 @@ impl DownloadManager {
                 if let Some(token) = tokens.get(task_id.as_str()) {
                     token.cancel();
                 }
-            }
-        }
-
-        // 等待一次让所有任务有机会清理
-        tokio::time::sleep(tokio::time::Duration::from_millis(100)).await;
-
-        // 批量移除 cancellation tokens
-        {
-            let mut tokens = self.cancellation_tokens.write().await;
-            for task_id in task_ids {
-                tokens.remove(task_id.as_str());
             }
         }
 
@@ -4870,14 +5735,35 @@ impl DownloadManager {
         (success, failed)
     }
 
-    /// 删除单个下载任务的内部实现（不触发 waiting_queue 清理、sleep 和 try_start_waiting_tasks）
+    /// Shared single/batch delete barrier. Cancel preparation first so it cannot
+    /// register new chunks while the scheduler drains already-admitted workers.
+    async fn stop_task_before_delete(&self, task_id: &str) {
+        let task = self.tasks.read().await.get(task_id).cloned();
+        if let Some(task) = task {
+            task.lock().await.request_delete();
+        }
+        {
+            let tokens = self.cancellation_tokens.read().await;
+            if let Some(token) = tokens.get(task_id) {
+                token.cancel();
+            }
+        }
+        self.chunk_scheduler.cancel_task_and_wait(task_id).await;
+        // A failure rollback admitted before delete intent may have requeued
+        // while we were draining preparation. Remove that late entry as well.
+        self.waiting_queue.write().await.retain(|id| id != task_id);
+        self.cancellation_tokens.write().await.remove(task_id);
+    }
+
+    /// 删除单个下载任务的内部实现（不触发 waiting_queue 清理和 try_start_waiting_tasks）
     async fn delete_task_internal(&self, task_id: &str, delete_file: bool) -> Result<()> {
         // 获取任务信息
         // 取真实 owner_uid
         let (group_id, is_backup, was_active, task_owner_uid_raw) = {
             let tasks = self.tasks.read().await;
             if let Some(task_arc) = tasks.get(task_id) {
-                let t = task_arc.lock().await;
+                let mut t = task_arc.lock().await;
+                t.request_delete();
                 let active = matches!(
                     t.status,
                     TaskStatus::Pending | TaskStatus::Downloading | TaskStatus::Decrypting
@@ -4888,8 +5774,7 @@ impl DownloadManager {
             }
         };
 
-        // 从调度器取消
-        self.chunk_scheduler.cancel_task(task_id).await;
+        self.stop_task_before_delete(task_id).await;
 
         // 🔥 释放槽位（覆盖三种持有方式：普通固定位 / 文件夹借调位 / 文件夹固定位直持有）
         let (slot_id_to_release, is_borrowed, uses_folder_fixed_slot) = {
@@ -4910,12 +5795,16 @@ impl DownloadManager {
             is_borrowed,
             uses_folder_fixed_slot,
         )
-            .await;
+        .await;
 
         // 移除任务
         let removed_task = self.tasks.write().await.remove(task_id);
+        // 🔥 issue192：移出 tasks 表之后做最终清扫（队列 / 令牌 / 按 id 的槽位）
+        self.final_delete_sweep(task_id, group_id.as_deref()).await;
         let mut local_path = None;
         let mut status_completed = None;
+        let mut has_resume_progress = false;
+        let mut owns_intermediate = false;
 
         if was_active && removed_task.is_some() {
             self.dec_active();
@@ -4924,30 +5813,37 @@ impl DownloadManager {
         if let Some(task) = removed_task {
             let t = task.lock().await;
             local_path = Some(t.local_path.clone());
-            status_completed = Some(t.status == TaskStatus::Completed);
+            status_completed = Some(task_output_completed(&t));
+            has_resume_progress = t.downloaded_size > 0;
+            owns_intermediate = owns_encrypted_intermediate(&t);
             drop(t);
+        } else if let Some(ref pm) = self.persistence_manager {
+            let pm = pm.lock().await;
+            let metadata = pm
+                .get_history_task(task_id)
+                .or_else(|| crate::persistence::metadata::load_metadata(pm.wal_dir(), task_id));
+            if let Some(meta) = metadata {
+                local_path = meta.local_path;
+                status_completed = meta.status.map(|status| {
+                    status == crate::persistence::types::TaskPersistenceStatus::Completed
+                });
+            }
         }
 
-        // 决定是否删除本地文件
-        let should_delete = match status_completed {
-            Some(true) => delete_file,
-            Some(false) => true,
-            None => delete_file,
-        };
-
         if let Some(path) = local_path {
-            if should_delete && path.exists() {
-                let _ = tokio::fs::remove_file(&path).await;
-            }
-
-            // 同时清理可能残留的 .downloading 临时文件
-            let temp_path = PathBuf::from(format!(
-                "{}{}",
-                path.display(),
-                crate::downloader::engine::DOWNLOADING_EXTENSION
-            ));
-            if temp_path.exists() {
-                let _ = tokio::fs::remove_file(&temp_path).await;
+            let has_resume_progress =
+                has_resume_progress || self.has_persisted_progress(task_id).await;
+            if let Err(e) = cleanup_deleted_task_files(
+                task_id,
+                &path,
+                status_completed,
+                has_resume_progress,
+                delete_file,
+                owns_intermediate,
+            )
+            .await
+            {
+                warn!("批量删除任务 {} 时清理本地文件失败: {}", task_id, e);
             }
         }
 
@@ -4966,7 +5862,7 @@ impl DownloadManager {
 
             owner_uid: Some(task_owner_uid_raw),
         })
-            .await;
+        .await;
 
         // 🔥 备份任务：补送 BackupTransferNotification::Deleted。与 delete_task 路径一致，
         //    避免批量删除走 batch_delete_tasks 后备份状态机看不到下载任务已删除。
@@ -4993,6 +5889,13 @@ impl DownloadManager {
         }
 
         Ok(())
+    }
+
+    /// 非阻塞地取任务句柄：任务表的锁被占用时返回 `None`（不等待）。
+    ///
+    /// 消息通知在发布终态事件的调用栈内用它抓住任务，任务随后被移出内存也不影响读取。
+    pub fn try_task_handle(&self, task_id: &str) -> Option<Arc<Mutex<DownloadTask>>> {
+        self.tasks.try_read().ok()?.get(task_id).cloned()
     }
 
     /// 获取任务
@@ -5169,6 +6072,9 @@ impl DownloadManager {
             let tasks = self.tasks.read().await;
             if let Some(task) = tasks.get(task_id) {
                 let mut t = task.lock().await;
+                if t.deletion_token.is_cancelled() {
+                    anyhow::bail!("任务正在删除: {}", task_id);
+                }
                 let old = format!("{:?}", t.status).to_lowercase();
                 let gid = t.group_id.clone();
                 let backup = t.is_backup;
@@ -5192,7 +6098,8 @@ impl DownloadManager {
 
         // 🔥 使用优先级方法加入等待队列
         let is_folder_subtask = group_id.is_some();
-        self.add_to_waiting_queue_with_task_type(task_id, is_backup, is_folder_subtask).await;
+        self.add_to_waiting_queue_with_task_type(task_id, is_backup, is_folder_subtask)
+            .await;
 
         let queue_len = self.waiting_queue.read().await.len();
         info!(
@@ -5211,7 +6118,7 @@ impl DownloadManager {
 
             owner_uid: Some(task_owner_uid_raw),
         })
-            .await;
+        .await;
 
         // 🔥 如果是备份任务，发送状态变更通知到 AutoBackupManager
         if is_backup {
@@ -5234,7 +6141,10 @@ impl DownloadManager {
                 if let Err(e) = tx.send(notification) {
                     warn!("发送备份任务等待状态通知失败: {}", e);
                 } else {
-                    info!("已发送备份任务等待状态通知: {} (Paused -> Pending)", task_id);
+                    info!(
+                        "已发送备份任务等待状态通知: {} (Paused -> Pending)",
+                        task_id
+                    );
                 }
             }
         }
@@ -5406,9 +6316,9 @@ impl DownloadManager {
             if let Some((history_tasks, _total)) = pm.get_history_tasks_by_type_and_status(
                 "download",
                 "completed",
-                true,  // exclude_backup
+                true, // exclude_backup
                 0,
-                500,   // 限制最多500条
+                500, // 限制最多500条
             ) {
                 for metadata in history_tasks {
                     // 排除已在当前任务中的（避免重复）
@@ -5504,8 +6414,8 @@ impl DownloadManager {
         conflict_strategy: Option<crate::uploader::conflict::DownloadConflictStrategy>,
         owner_uid: crate::auth::Uid,
     ) -> Result<String> {
-        use crate::uploader::conflict_resolver::ConflictResolver;
         use crate::uploader::conflict::ConflictResolution;
+        use crate::uploader::conflict_resolver::ConflictResolver;
 
         // 获取默认策略（如果未指定，使用 Overwrite 默认值）
         let strategy = self.resolve_conflict_strategy(conflict_strategy).await;
@@ -5518,7 +6428,8 @@ impl DownloadManager {
             ConflictResolution::Proceed => local_path,
             ConflictResolution::Skip => {
                 // 发送跳过事件
-                let filename = local_path.file_name()
+                let filename = local_path
+                    .file_name()
                     .and_then(|n| n.to_str())
                     .unwrap_or("unknown")
                     .to_string();
@@ -5535,7 +6446,7 @@ impl DownloadManager {
                     // 不再用共享 manager 的 self.owner_uid（共享 manager 下不可靠）
                     owner_uid: Some(owner_uid.raw()),
                 })
-                    .await;
+                .await;
 
                 // 返回特殊的 skipped 标记，而不是错误
                 return Ok("skipped".to_string());
@@ -5609,7 +6520,7 @@ impl DownloadManager {
             //
             owner_uid: Some(owner_uid.raw()),
         })
-            .await;
+        .await;
 
         Ok(task_id)
     }
@@ -5625,7 +6536,10 @@ impl DownloadManager {
         Some(DownloadTask {
             id: metadata.task_id.clone(),
             // 多账号归属：从 metadata 恢复，缺失时为默认 Uid(0)
-            owner_uid: metadata.owner_uid.map(crate::auth::Uid::new).unwrap_or_default(),
+            owner_uid: metadata
+                .owner_uid
+                .map(crate::auth::Uid::new)
+                .unwrap_or_default(),
             fs_id,
             remote_path,
             local_path,
@@ -5663,10 +6577,12 @@ impl DownloadManager {
             next_retry_at: None,
             // 🔥 R20: 解密协程版本号（历史任务从 0 开始，无遗留协程，安全）
             decrypt_epoch: 0,
+            deletion_token: CancellationToken::new(),
             // 🔥 R22: 解密原子提交标志（历史任务已是 Completed，无关运行时收尾）
             decrypt_committed: false,
             // 🔥 收尾/解密协程已 spawn 标记（历史任务无遗留协程，从 false 开始）
             finalize_spawned: false,
+            output_finalized: false,
         })
     }
 
@@ -5750,32 +6666,68 @@ impl DownloadManager {
 
     /// 清除失败的任务
     pub async fn clear_failed(&self) -> usize {
-        let mut tasks = self.tasks.write().await;
-        let mut to_remove = Vec::new();
+        let count = self.clear_failed_matching(|_| true).await;
+        info!("清除了 {} 个失败的任务", count);
+        count
+    }
 
-        for (id, task) in tasks.iter() {
-            let t = task.lock().await;
-            if t.status == TaskStatus::Failed {
-                to_remove.push((id.clone(), t.local_path.clone()));
+    /// 从任务表移除匹配的失败任务，再在锁外清理其临时文件与持久化记录
+    ///
+    /// 失败任务未写过正式路径，正式路径上的文件属于用户，不动。持久化记录必须
+    /// 一并清除，否则重启后任务会从 WAL / 元数据恢复回来。
+    async fn clear_failed_matching(&self, matches: impl Fn(&DownloadTask) -> bool) -> usize {
+        let removed = {
+            let mut tasks = self.tasks.write().await;
+            let mut removed = Vec::new();
+            for (id, task) in tasks.iter() {
+                let t = task.lock().await;
+                if t.status == TaskStatus::Failed && matches(&t) {
+                    removed.push((
+                        id.clone(),
+                        t.local_path.clone(),
+                        t.downloaded_size > 0,
+                        owns_encrypted_intermediate(&t),
+                    ));
+                }
             }
-        }
+            for (id, _, _, _) in &removed {
+                tasks.remove(id);
+            }
+            removed
+        };
 
-        let count = to_remove.len();
-        for (id, local_path) in to_remove {
-            tasks.remove(&id);
-
-            // 删除失败任务的临时文件
-            if local_path.exists() {
-                if let Err(e) = std::fs::remove_file(&local_path) {
-                    warn!("删除失败任务的临时文件失败: {:?}, 错误: {}", local_path, e);
-                } else {
-                    info!("已删除失败任务的临时文件: {:?}", local_path);
+        for (id, local_path, has_resume_progress, owns_intermediate) in &removed {
+            let has_resume_progress = *has_resume_progress || self.has_persisted_progress(id).await;
+            if let Err(e) = cleanup_deleted_task_files(
+                id,
+                local_path,
+                Some(false),
+                has_resume_progress,
+                false,
+                *owns_intermediate,
+            )
+            .await
+            {
+                warn!("清除失败任务 {} 的本地临时文件失败: {}", id, e);
+            }
+            if let Some(ref pm) = self.persistence_manager {
+                if let Err(e) = pm.lock().await.on_task_deleted(id) {
+                    warn!("清除失败任务 {} 的持久化记录失败: {}", id, e);
                 }
             }
         }
+        removed.len()
+    }
 
-        info!("清除了 {} 个失败的任务", count);
-        count
+    /// 任务在持久化层是否记录了断点进度（已完成分片或分片内进度）
+    async fn has_persisted_progress(&self, task_id: &str) -> bool {
+        let Some(ref pm) = self.persistence_manager else {
+            return false;
+        };
+        let pm = pm.lock().await;
+        pm.get_completed_chunks(task_id)
+            .is_some_and(|chunks| !chunks.is_empty())
+            || pm.get_partial_progress(task_id).is_some()
     }
 
     // ==================== 批量操作方法 ====================
@@ -5793,7 +6745,10 @@ impl DownloadManager {
             let task = self.tasks.read().await.get(id).cloned();
             if let Some(task) = task {
                 let mut t = task.lock().await;
-                if t.status == TaskStatus::Pending && !t.is_backup {
+                if t.status == TaskStatus::Pending
+                    && !t.is_backup
+                    && !t.deletion_token.is_cancelled()
+                {
                     let group_id = t.group_id.clone();
                     let is_backup = t.is_backup;
                     // 取真实 owner_uid
@@ -5830,7 +6785,7 @@ impl DownloadManager {
 
                         owner_uid: Some(task_owner_uid_raw),
                     })
-                        .await;
+                    .await;
 
                     self.publish_event(DownloadEvent::Paused {
                         task_id: id.to_string(),
@@ -5839,7 +6794,7 @@ impl DownloadManager {
 
                         owner_uid: Some(task_owner_uid_raw),
                     })
-                        .await;
+                    .await;
 
                     pending_paused.push(id.clone());
                     results.push((id.clone(), true, None));
@@ -5852,7 +6807,10 @@ impl DownloadManager {
             let paused_set: std::collections::HashSet<&String> = pending_paused.iter().collect();
             let mut queue = self.waiting_queue.write().await;
             queue.retain(|id| !paused_set.contains(id));
-            info!("批量暂停：从等待队列移除 {} 个非备份 Pending 任务", pending_paused.len());
+            info!(
+                "批量暂停：从等待队列移除 {} 个非备份 Pending 任务",
+                pending_paused.len()
+            );
         }
 
         // 🔥 第二步：暂停活跃任务（Downloading），跳过已处理的 Pending 任务
@@ -5891,7 +6849,10 @@ impl DownloadManager {
                 if let Some(fm) = fm_opt {
                     for folder_id in &affected_folder_ids {
                         if let Err(e) = fm.pause_folder(folder_id).await {
-                            warn!("批量暂停：文件夹 {} 状态更新失败（可能已暂停）: {}", folder_id, e);
+                            warn!(
+                                "批量暂停：文件夹 {} 状态更新失败（可能已暂停）: {}",
+                                folder_id, e
+                            );
                         }
                     }
                 }
@@ -5945,7 +6906,11 @@ impl DownloadManager {
     }
 
     /// 批量删除下载任务
-    pub async fn batch_delete(&self, task_ids: &[String], delete_files: bool) -> Vec<(String, bool, Option<String>)> {
+    pub async fn batch_delete(
+        &self,
+        task_ids: &[String],
+        delete_files: bool,
+    ) -> Vec<(String, bool, Option<String>)> {
         let mut results = Vec::with_capacity(task_ids.len());
         for id in task_ids {
             match self.delete_task(id, delete_files).await {
@@ -6129,13 +7094,14 @@ impl DownloadManager {
             drop(pm_guard);
 
             if let Some(db) = history_db {
-                match db.remove_tasks_by_type_status_owner(
-                    "download",
-                    "completed",
-                    Some(uid.raw()),
-                ) {
+                match db.remove_tasks_by_type_status_owner("download", "completed", Some(uid.raw()))
+                {
                     Ok(count) => history_count = count,
-                    Err(e) => warn!("从历史数据库删除已完成下载任务（按 owner_uid={}）失败: {}", uid.raw(), e),
+                    Err(e) => warn!(
+                        "从历史数据库删除已完成下载任务（按 owner_uid={}）失败: {}",
+                        uid.raw(),
+                        e
+                    ),
                 }
                 match db.remove_completed_folders_for_owner(Some(uid.raw())) {
                     Ok(count) => {
@@ -6146,7 +7112,11 @@ impl DownloadManager {
                             uid.raw()
                         );
                     }
-                    Err(e) => warn!("从历史数据库删除已完成文件夹任务（按 owner_uid={}）失败: {}", uid.raw(), e),
+                    Err(e) => warn!(
+                        "从历史数据库删除已完成文件夹任务（按 owner_uid={}）失败: {}",
+                        uid.raw(),
+                        e
+                    ),
                 }
             }
         }
@@ -6175,29 +7145,7 @@ impl DownloadManager {
 
     /// 清除指定账号下失败的任务
     pub async fn clear_failed_for_uid(&self, uid: crate::auth::Uid) -> usize {
-        let mut tasks = self.tasks.write().await;
-        let mut to_remove = Vec::new();
-
-        for (id, task) in tasks.iter() {
-            let t = task.lock().await;
-            if t.owner_uid == uid && t.status == TaskStatus::Failed {
-                to_remove.push((id.clone(), t.local_path.clone()));
-            }
-        }
-
-        let count = to_remove.len();
-        for (id, local_path) in to_remove {
-            tasks.remove(&id);
-
-            if local_path.exists() {
-                if let Err(e) = std::fs::remove_file(&local_path) {
-                    warn!("删除失败任务的临时文件失败: {:?}, 错误: {}", local_path, e);
-                } else {
-                    info!("已删除失败任务的临时文件: {:?}", local_path);
-                }
-            }
-        }
-
+        let count = self.clear_failed_matching(|t| t.owner_uid == uid).await;
         info!("清除了 {} 个失败的任务（owner_uid={}）", count, uid.raw());
         count
     }
@@ -6448,7 +7396,10 @@ impl DownloadManager {
     }
 
     /// 设置任务完成通知发送器（用于文件夹下载补充任务）
-    pub async fn set_task_completed_sender(&self, tx: tokio::sync::mpsc::UnboundedSender<(String, String, u64, u64, bool)>) {
+    pub async fn set_task_completed_sender(
+        &self,
+        tx: tokio::sync::mpsc::UnboundedSender<(String, String, u64, u64, bool)>,
+    ) {
         self.chunk_scheduler.set_task_completed_sender(tx).await;
     }
 
@@ -6456,9 +7407,14 @@ impl DownloadManager {
     ///
     /// AutoBackupManager 调用此方法设置 channel sender，
     /// 所有备份相关事件（进度、状态、完成、失败等）都通过此 channel 发送
-    pub async fn set_backup_notification_sender(&self, tx: tokio::sync::mpsc::UnboundedSender<BackupTransferNotification>) {
+    pub async fn set_backup_notification_sender(
+        &self,
+        tx: tokio::sync::mpsc::UnboundedSender<BackupTransferNotification>,
+    ) {
         // 设置到调度器（用于进度和完成/失败事件）
-        self.chunk_scheduler.set_backup_notification_sender(tx.clone()).await;
+        self.chunk_scheduler
+            .set_backup_notification_sender(tx.clone())
+            .await;
         // 设置到管理器自身（用于状态变更事件，如暂停/恢复）
         let mut guard = self.backup_notification_tx.write().await;
         *guard = Some(tx);
@@ -6470,6 +7426,15 @@ impl DownloadManager {
         let mut guard = self.folder_progress_tx.write().await;
         *guard = Some(tx);
         info!("下载管理器已设置文件夹进度通知发送器");
+    }
+
+    /// 测试用：直接把任务放进任务表（不启动、不持久化）
+    #[cfg(test)]
+    pub(crate) async fn insert_task_for_test(&self, task: DownloadTask) {
+        self.tasks
+            .write()
+            .await
+            .insert(task.id.clone(), Arc::new(Mutex::new(task)));
     }
 
     /// 根据 group_id 获取任务列表
@@ -6651,6 +7616,7 @@ impl DownloadManager {
                 // scheduler::try_decrypt_if_encrypted 7.8 段的实现注释。
                 let already_committed = task.decrypt_committed;
                 let active = !already_committed
+                    && !task.deletion_token.is_cancelled()
                     && matches!(
                         task.status,
                         TaskStatus::Downloading | TaskStatus::Pending | TaskStatus::Decrypting
@@ -6720,7 +7686,7 @@ impl DownloadManager {
                     is_borrowed_slot,
                     uses_folder_fixed_slot,
                 )
-                    .await;
+                .await;
             }
         }
     }
@@ -6886,15 +7852,28 @@ impl DownloadManager {
 
         // 添加到任务列表
         let task_arc = Arc::new(Mutex::new(task));
-        self.tasks.write().await.insert(task_id.clone(), task_arc.clone());
+        self.tasks
+            .write()
+            .await
+            .insert(task_id.clone(), task_arc.clone());
 
         // 🔥 暂停/失败态的任务都不分配槽位，等待用户手动恢复/重试时再分配
         // 这样可以让正在下载的任务借用更多槽位
         if is_single_file {
-            let restored_state = if recovery_info.is_failed { "失败状态" } else { "暂停状态" };
-            info!("单文件任务 {} 恢复完成 ({}，不占用槽位)", task_id, restored_state);
+            let restored_state = if recovery_info.is_failed {
+                "失败状态"
+            } else {
+                "暂停状态"
+            };
+            info!(
+                "单文件任务 {} 恢复完成 ({}，不占用槽位)",
+                task_id, restored_state
+            );
         } else {
-            info!("文件夹子任务 {} 恢复完成，槽位由 FolderManager 管理", task_id);
+            info!(
+                "文件夹子任务 {} 恢复完成，槽位由 FolderManager 管理",
+                task_id
+            );
         }
 
         // 🔥 恢复持久化状态（重新加载到内存）
@@ -6984,7 +7963,7 @@ impl Drop for DownloadManager {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::auth::UserAuth;
+    use crate::auth::{Uid, UserAuth};
     use tempfile::TempDir;
 
     pub(super) fn create_mock_user_auth() -> UserAuth {
@@ -6993,7 +7972,7 @@ mod tests {
             username: "test_user".to_string(),
             nickname: Some("测试用户".to_string()),
             avatar_url: Some("https://example.com/avatar.jpg".to_string()),
-            vip_type: Some(2),                                // SVIP
+            vip_type: Some(2), // SVIP
             vip_level: None,
             phone: None,
             total_space: Some(2 * 1024 * 1024 * 1024 * 1024), // 2TB
@@ -7018,7 +7997,9 @@ mod tests {
     async fn test_manager_creation() {
         let temp_dir = TempDir::new().unwrap();
         let user_auth = create_mock_user_auth();
-        let manager = DownloadManager::new(user_auth, temp_dir.path().to_path_buf()).await.unwrap();
+        let manager = DownloadManager::new(user_auth, temp_dir.path().to_path_buf())
+            .await
+            .unwrap();
 
         assert_eq!(manager.download_dir().await, temp_dir.path());
         assert_eq!(manager.get_all_tasks().await.len(), 0);
@@ -7028,7 +8009,9 @@ mod tests {
     async fn test_create_task() {
         let temp_dir = TempDir::new().unwrap();
         let user_auth = create_mock_user_auth();
-        let manager = DownloadManager::new(user_auth, temp_dir.path().to_path_buf()).await.unwrap();
+        let manager = DownloadManager::new(user_auth, temp_dir.path().to_path_buf())
+            .await
+            .unwrap();
 
         let task_id = manager
             .create_task(
@@ -7053,7 +8036,9 @@ mod tests {
     async fn test_delete_task() {
         let temp_dir = TempDir::new().unwrap();
         let user_auth = create_mock_user_auth();
-        let manager = DownloadManager::new(user_auth, temp_dir.path().to_path_buf()).await.unwrap();
+        let manager = DownloadManager::new(user_auth, temp_dir.path().to_path_buf())
+            .await
+            .unwrap();
 
         let task_id = manager
             .create_task(
@@ -7076,7 +8061,9 @@ mod tests {
     async fn test_clear_completed() {
         let temp_dir = TempDir::new().unwrap();
         let user_auth = create_mock_user_auth();
-        let manager = DownloadManager::new(user_auth, temp_dir.path().to_path_buf()).await.unwrap();
+        let manager = DownloadManager::new(user_auth, temp_dir.path().to_path_buf())
+            .await
+            .unwrap();
 
         // 创建3个任务
         let task_id1 = manager
@@ -7138,10 +8125,8 @@ mod tests {
 
         // 第一阶段：模拟上一次运行——写入 WAL 然后“崩溃”
         {
-            let pm_prev = crate::persistence::PersistenceManager::new(
-                pm_config.clone(),
-                temp_dir.path(),
-            );
+            let pm_prev =
+                crate::persistence::PersistenceManager::new(pm_config.clone(), temp_dir.path());
             pm_prev
                 .register_download_task(
                     "dl_cold".to_string(),
@@ -7151,8 +8136,14 @@ mod tests {
                     file_size,
                     chunk_size,
                     total_chunks,
-                    None, None, None,
-                    false, None, None, None, None,
+                    None,
+                    None,
+                    None,
+                    false,
+                    None,
+                    None,
+                    None,
+                    None,
                     None, // owner_uid_override
                 )
                 .unwrap();
@@ -7165,15 +8156,13 @@ mod tests {
         }
 
         // 第二阶段：模拟冷重启——新建 PersistenceManager（内存状态为空）
-        let pm_new = crate::persistence::PersistenceManager::new(
-            pm_config,
-            temp_dir.path(),
-        );
+        let pm_new = crate::persistence::PersistenceManager::new(pm_config, temp_dir.path());
         let pm_arc = Arc::new(Mutex::new(pm_new));
 
         let user_auth = create_mock_user_auth();
-        let mut manager =
-            DownloadManager::new(user_auth, temp_dir.path().to_path_buf()).await.unwrap();
+        let mut manager = DownloadManager::new(user_auth, temp_dir.path().to_path_buf())
+            .await
+            .unwrap();
         manager.persistence_manager = Some(pm_arc.clone());
 
         // 构建 DownloadRecoveryInfo
@@ -7252,8 +8241,14 @@ mod tests {
                     file_size,
                     chunk_size,
                     total_chunks,
-                    None, None, None,
-                    false, None, None, None, None,
+                    None,
+                    None,
+                    None,
+                    false,
+                    None,
+                    None,
+                    None,
+                    None,
                     None, // owner_uid_override
                 )
                 .unwrap();
@@ -7314,8 +8309,9 @@ mod tests {
             .unwrap();
 
         let user_auth = create_mock_user_auth();
-        let mut manager =
-            DownloadManager::new(user_auth, temp_dir.path().to_path_buf()).await.unwrap();
+        let mut manager = DownloadManager::new(user_auth, temp_dir.path().to_path_buf())
+            .await
+            .unwrap();
         manager.persistence_manager = Some(Arc::new(Mutex::new(pm)));
 
         // 内存中并无该任务（已完成移除），但历史库标记 Completed。
@@ -7328,7 +8324,13 @@ mod tests {
 
         // 内存中的在途任务仍按内存状态返回。
         let live_id = manager
-            .create_task(7, "/remote/live.bin".to_string(), "live.bin".to_string(), 1024, None)
+            .create_task(
+                7,
+                "/remote/live.bin".to_string(),
+                "live.bin".to_string(),
+                1024,
+                None,
+            )
             .await
             .unwrap();
         assert_eq!(
@@ -7341,6 +8343,1085 @@ mod tests {
             manager.lookup_aggregate_outcome("does_not_exist").await,
             DownloadAggregateOutcome::NotFound,
         );
+    }
+    /// A delayed worker opens the output only after delete has cancelled it.
+    /// Both entry points must join it before cleaning up, even when the task
+    /// was already removed from the scheduler (e.g. pause/requeue).
+    async fn issue192_schedule_info(
+        manager: &DownloadManager,
+        task: Arc<Mutex<DownloadTask>>,
+        token: CancellationToken,
+    ) -> TaskScheduleInfo {
+        let t = task.lock().await;
+        let mut chunks =
+            crate::downloader::ChunkManager::new(t.total_size, t.total_size, t.owner_uid);
+        chunks.mark_completed(0);
+        TaskScheduleInfo {
+            task_id: t.id.clone(),
+            task: task.clone(),
+            chunk_manager: Arc::new(Mutex::new(chunks)),
+            speed_calc: Arc::new(Mutex::new(
+                crate::downloader::SpeedCalculator::with_default_window(),
+            )),
+            client: Arc::new(std::sync::RwLock::new(reqwest::Client::new())),
+            cookie: String::new(),
+            referer: None,
+            url_health: Arc::new(Mutex::new(UrlHealthManager::new(vec![], vec![]))),
+            output_path: crate::downloader::engine::build_download_temp_path(&t.local_path, &t.id),
+            chunk_size: t.total_size,
+            total_size: t.total_size,
+            cancellation_token: token,
+            active_chunk_count: Arc::new(AtomicUsize::new(0)),
+            consecutive_chunk_failures: Arc::new(AtomicU32::new(0)),
+            max_concurrent_chunks: 1,
+            persistence_manager: manager.persistence_manager.clone(),
+            ws_manager: None,
+            progress_throttler: Arc::new(ProgressThrottler::default()),
+            folder_progress_tx: None,
+            backup_notification_tx: None,
+            slot_id: None,
+            is_borrowed_slot: false,
+            task_slot_pool: None,
+            encryption_service: None,
+            snapshot_manager: None,
+            encryption_config_store: None,
+            manager_tasks: Some(manager.tasks.clone()),
+            max_retries: 1,
+            fallback_mgr: None,
+            slot_touch_throttler: Arc::new(crate::task_slot_pool::SlotTouchThrottler::new(
+                manager.task_slot_pool.clone(),
+                t.id.clone(),
+            )),
+            requeue_tx: None,
+            http11_trigger: None,
+            folder_manager: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn test_issue192_delete_queued_finalize_without_archive_or_count_leak() {
+        use crate::downloader::budget_scheduler::BudgetScheduler;
+        for batch in [false, true] {
+            for delete_file in [false, true] {
+                let dir = TempDir::new().unwrap();
+                // No permits: deterministically stop the real finalizer before IO.
+                let manager = DownloadManager::new_for_account(
+                    create_mock_user_auth(),
+                    dir.path().to_path_buf(),
+                    10,
+                    5,
+                    3,
+                    None,
+                    None,
+                    BudgetScheduler::new(Default::default()),
+                    Arc::new(tokio::sync::Semaphore::new(0)),
+                )
+                .unwrap();
+                let path = dir.path().join("queued.bin");
+                let mut t =
+                    DownloadTask::new(1, "/queued.bin".into(), path.clone(), 4, Uid::default());
+                t.mark_downloading();
+                let id = t.id.clone();
+                let temporary = crate::downloader::engine::build_download_temp_path(&path, &id);
+                tokio::fs::write(&temporary, b"data").await.unwrap();
+                let task = Arc::new(Mutex::new(t));
+                manager.tasks.write().await.insert(id.clone(), task.clone());
+                manager.inc_active();
+                let token = CancellationToken::new();
+                manager
+                    .cancellation_tokens
+                    .write()
+                    .await
+                    .insert(id.clone(), token.clone());
+                let info = issue192_schedule_info(&manager, task.clone(), token.clone()).await;
+                assert!(manager.chunk_scheduler.register_task(info).await.unwrap());
+                tokio::time::timeout(std::time::Duration::from_secs(2), token.cancelled())
+                    .await
+                    .unwrap();
+                assert!(task.lock().await.finalize_spawned);
+                tokio::time::timeout(std::time::Duration::from_secs(2), async {
+                    if batch {
+                        assert_eq!(
+                            manager
+                                .batch_delete_tasks(std::slice::from_ref(&id), delete_file)
+                                .await,
+                            (1, 0)
+                        );
+                    } else {
+                        manager.delete_task(&id, delete_file).await.unwrap();
+                    }
+                })
+                .await
+                .expect("delete must wake a finalizer waiting on the decrypt semaphore");
+                assert_eq!(manager.active_task_count(), 0);
+                assert!(manager.get_task(&id).await.is_none());
+                assert!(!path.exists());
+                assert!(!temporary.exists());
+                assert_ne!(task.lock().await.status, TaskStatus::Completed);
+            }
+        }
+    }
+
+    /// issue192 v3 helper: a downloading task registered in the manager that owns
+    /// a real global fixed slot and a cancellation token.
+    async fn issue192_task_with_slot(
+        manager: &DownloadManager,
+        dir: &TempDir,
+        name: &str,
+    ) -> (String, Arc<Mutex<DownloadTask>>, CancellationToken) {
+        let mut t = DownloadTask::new(
+            1,
+            format!("/{name}"),
+            dir.path().join(name),
+            4,
+            Uid::default(),
+        );
+        t.mark_downloading();
+        let id = t.id.clone();
+        let (sid, preempted) = manager
+            .task_slot_pool
+            .allocate_fixed_slot_with_priority(
+                &id,
+                false,
+                crate::task_slot_pool::TaskPriority::Normal,
+            )
+            .await
+            .expect("test pool must have a free slot");
+        assert!(preempted.is_none());
+        t.slot_id = Some(sid);
+        let task = Arc::new(Mutex::new(t));
+        manager.tasks.write().await.insert(id.clone(), task.clone());
+        manager.inc_active();
+        let token = CancellationToken::new();
+        manager
+            .cancellation_tokens
+            .write()
+            .await
+            .insert(id.clone(), token.clone());
+        (id, task, token)
+    }
+
+    #[tokio::test]
+    async fn test_issue192_auto_requeue_skips_deleting_task_without_double_dec() {
+        let dir = TempDir::new().unwrap();
+        let manager = DownloadManager::new(create_mock_user_auth(), dir.path().to_path_buf())
+            .await
+            .unwrap();
+        let free_before = manager.task_slot_pool.available_slots().await;
+        // A second active task makes a double decrement observable (dec_active clamps at 0).
+        let (_other, _other_task, _other_token) =
+            issue192_task_with_slot(&manager, &dir, "other.bin").await;
+        let (id, task, _token) = issue192_task_with_slot(&manager, &dir, "victim.bin").await;
+        assert_eq!(manager.active_task_count(), 2);
+
+        task.lock().await.request_delete();
+        manager
+            .auto_requeue_task(&id, "network".into())
+            .await
+            .unwrap();
+        {
+            let t = task.lock().await;
+            assert_eq!(
+                t.status,
+                TaskStatus::Downloading,
+                "must not flip to Pending"
+            );
+            assert_eq!(t.requeue_count, 0);
+            assert!(t.next_retry_at.is_none());
+        }
+        assert!(!manager.waiting_queue.read().await.contains(&id));
+        assert_eq!(
+            manager.active_task_count(),
+            2,
+            "requeue must not touch the count"
+        );
+
+        manager.delete_task(&id, true).await.unwrap();
+        assert_eq!(
+            manager.active_task_count(),
+            1,
+            "delete decrements exactly once"
+        );
+        assert!(!manager.waiting_queue.read().await.contains(&id));
+        assert!(!manager.cancellation_tokens.read().await.contains_key(&id));
+        assert_eq!(
+            manager.task_slot_pool.available_slots().await,
+            free_before - 1,
+            "only the other task still owns a slot"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_issue192_auto_requeue_then_delete_keeps_active_count_consistent() {
+        let dir = TempDir::new().unwrap();
+        let manager = DownloadManager::new(create_mock_user_auth(), dir.path().to_path_buf())
+            .await
+            .unwrap();
+        let free_before = manager.task_slot_pool.available_slots().await;
+        let (_other, _other_task, _other_token) =
+            issue192_task_with_slot(&manager, &dir, "other.bin").await;
+        let (id, task, token) = issue192_task_with_slot(&manager, &dir, "victim.bin").await;
+
+        manager
+            .auto_requeue_task(&id, "network".into())
+            .await
+            .unwrap();
+        assert!(token.is_cancelled());
+        assert_eq!(task.lock().await.status, TaskStatus::Pending);
+        assert!(manager.waiting_queue.read().await.contains(&id));
+        // Pending counts as active (create/resume/calibration semantics).
+        assert_eq!(manager.active_task_count(), 2);
+        assert_eq!(
+            manager.task_slot_pool.available_slots().await,
+            free_before - 1
+        );
+
+        manager.delete_task(&id, true).await.unwrap();
+        assert_eq!(manager.active_task_count(), 1, "no double decrement");
+        assert!(!manager.waiting_queue.read().await.contains(&id));
+
+        // Paused -> Pending through auto_requeue re-enters the active set.
+        let (pid, ptask, _ptoken) = issue192_task_with_slot(&manager, &dir, "paused.bin").await;
+        ptask.lock().await.mark_paused();
+        manager.dec_active();
+        assert_eq!(manager.active_task_count(), 1);
+        manager
+            .auto_requeue_task(&pid, "network".into())
+            .await
+            .unwrap();
+        assert_eq!(ptask.lock().await.status, TaskStatus::Pending);
+        assert_eq!(manager.active_task_count(), 2);
+    }
+
+    #[tokio::test]
+    async fn test_issue192_start_paths_reclaim_slot_of_deleting_task() {
+        let dir = TempDir::new().unwrap();
+        let manager = DownloadManager::new(create_mock_user_auth(), dir.path().to_path_buf())
+            .await
+            .unwrap();
+        let free_before = manager.task_slot_pool.available_slots().await;
+
+        // start_task_internal: caller already allocated a slot, then delete intent appears.
+        let (id, task, _token) = issue192_task_with_slot(&manager, &dir, "start.bin").await;
+        manager.cancellation_tokens.write().await.remove(&id);
+        task.lock().await.request_delete();
+        manager.start_task_internal(&id).await.unwrap();
+        assert_eq!(manager.task_slot_pool.available_slots().await, free_before);
+        assert!(!manager.cancellation_tokens.read().await.contains_key(&id));
+        assert!(!manager.waiting_queue.read().await.contains(&id));
+
+        // Waiting-queue consumer: a deleting task is dropped after pop, no slot allocated,
+        // not requeued, no token created.
+        let mut t = DownloadTask::new(1, "/q".into(), dir.path().join("q"), 4, Uid::default());
+        t.request_delete();
+        let qid = t.id.clone();
+        manager
+            .tasks
+            .write()
+            .await
+            .insert(qid.clone(), Arc::new(Mutex::new(t)));
+        manager.waiting_queue.write().await.push_back(qid.clone());
+        manager.try_start_waiting_tasks().await;
+        assert!(!manager.waiting_queue.read().await.contains(&qid));
+        assert!(!manager.cancellation_tokens.read().await.contains_key(&qid));
+        assert_eq!(manager.task_slot_pool.available_slots().await, free_before);
+
+        // Post-allocation gate: delete finished (task gone) after the slot was taken.
+        let ghost = "issue192-ghost".to_string();
+        let ghost_task = Arc::new(Mutex::new(DownloadTask::new(
+            1,
+            "/g".into(),
+            dir.path().join("g"),
+            4,
+            Uid::default(),
+        )));
+        manager
+            .task_slot_pool
+            .allocate_fixed_slot_with_priority(
+                &ghost,
+                false,
+                crate::task_slot_pool::TaskPriority::Normal,
+            )
+            .await
+            .unwrap();
+        let ghost_token = CancellationToken::new();
+        manager
+            .cancellation_tokens
+            .write()
+            .await
+            .insert(ghost.clone(), ghost_token.clone());
+        assert!(
+            DownloadManager::start_blocked_by_delete_static(&manager.tasks, &ghost, &ghost_task)
+                .await
+        );
+        DownloadManager::abandon_deleted_start_static(
+            &ghost,
+            None,
+            &manager.cancellation_tokens,
+            &manager.task_slot_pool,
+            &manager.folder_manager,
+        )
+        .await;
+        assert!(ghost_token.is_cancelled());
+        assert!(!manager
+            .cancellation_tokens
+            .read()
+            .await
+            .contains_key(&ghost));
+        assert_eq!(manager.task_slot_pool.available_slots().await, free_before);
+
+        // A live, non-deleting task in the table passes the gate.
+        let live = Arc::new(Mutex::new(DownloadTask::new(
+            1,
+            "/l".into(),
+            dir.path().join("l"),
+            4,
+            Uid::default(),
+        )));
+        let lid = live.lock().await.id.clone();
+        manager
+            .tasks
+            .write()
+            .await
+            .insert(lid.clone(), live.clone());
+        assert!(
+            !DownloadManager::start_blocked_by_delete_static(&manager.tasks, &lid, &live).await
+        );
+    }
+
+    #[tokio::test]
+    async fn test_issue192_failure_rollback_releases_slot_of_deleting_task() {
+        let dir = TempDir::new().unwrap();
+        let manager = DownloadManager::new(create_mock_user_auth(), dir.path().to_path_buf())
+            .await
+            .unwrap();
+        let free_before = manager.task_slot_pool.available_slots().await;
+        let (id, task, token) = issue192_task_with_slot(&manager, &dir, "fail.bin").await;
+        task.lock().await.request_delete();
+
+        DownloadManager::handle_task_failure(
+            id.clone(),
+            task.clone(),
+            "prepare failed".into(),
+            manager.waiting_queue.clone(),
+            manager.cancellation_tokens.clone(),
+            None,
+            None,
+            manager.tasks.clone(),
+            manager.task_slot_pool.clone(),
+            manager.folder_manager.clone(),
+            None,
+            manager.chunk_scheduler.clone(),
+        )
+        .await;
+
+        assert_eq!(manager.task_slot_pool.available_slots().await, free_before);
+        assert!(token.is_cancelled());
+        assert!(!manager.cancellation_tokens.read().await.contains_key(&id));
+        assert!(!manager.waiting_queue.read().await.contains(&id));
+        assert_eq!(
+            task.lock().await.status,
+            TaskStatus::Downloading,
+            "not marked failed"
+        );
+
+        manager.delete_task(&id, true).await.unwrap();
+        assert_eq!(manager.active_task_count(), 0);
+        assert_eq!(manager.task_slot_pool.available_slots().await, free_before);
+    }
+
+    #[tokio::test]
+    async fn test_issue192_preempted_deleting_task_is_not_requeued() {
+        let dir = TempDir::new().unwrap();
+        let manager = DownloadManager::new(create_mock_user_auth(), dir.path().to_path_buf())
+            .await
+            .unwrap();
+        let (id, task, token) = issue192_task_with_slot(&manager, &dir, "pre.bin").await;
+        task.lock().await.request_delete();
+        DownloadManager::pause_and_requeue_preempted_task(
+            &manager.tasks,
+            &manager.cancellation_tokens,
+            &manager.waiting_queue,
+            &id,
+        )
+        .await;
+        assert!(token.is_cancelled());
+        assert_eq!(task.lock().await.status, TaskStatus::Downloading);
+        assert!(!manager.waiting_queue.read().await.contains(&id));
+
+        task.lock().await.mark_paused();
+        manager.add_preempted_backup_to_queue(&id).await;
+        assert_eq!(task.lock().await.status, TaskStatus::Paused);
+        assert!(!manager.waiting_queue.read().await.contains(&id));
+        assert!(manager.resume_task(&id).await.is_err());
+        assert!(manager.requeue_paused_task(&id).await.is_err());
+        assert!(manager.set_task_pending_and_queue(&id).await.is_err());
+        assert_eq!(task.lock().await.status, TaskStatus::Paused);
+        assert!(!manager.waiting_queue.read().await.contains(&id));
+    }
+
+    #[tokio::test]
+    async fn test_issue192_v4_queue_never_admits_deleted_or_deleting_ids() {
+        let dir = TempDir::new().unwrap();
+        let manager = DownloadManager::new(create_mock_user_auth(), dir.path().to_path_buf())
+            .await
+            .unwrap();
+        let (id, task, _token) = issue192_task_with_slot(&manager, &dir, "q.bin").await;
+        task.lock().await.request_delete();
+        // Every fallback enqueue helper refuses a deleting task.
+        manager
+            .add_to_waiting_queue_with_task_type(&id, false, false)
+            .await;
+        manager.add_to_waiting_queue_by_priority(&id, true).await;
+        DownloadManager::add_to_queue_by_priority(
+            &manager.waiting_queue,
+            &manager.tasks,
+            &id,
+            false,
+            true,
+        )
+        .await;
+        assert!(!manager.waiting_queue.read().await.contains(&id));
+
+        manager.delete_task(&id, true).await.unwrap();
+        // A consumer that popped the id before delete and re-pushes after it finished.
+        DownloadManager::add_to_queue_by_priority(
+            &manager.waiting_queue,
+            &manager.tasks,
+            &id,
+            false,
+            false,
+        )
+        .await;
+        manager
+            .add_to_waiting_queue_with_task_type(&id, true, false)
+            .await;
+        assert!(!manager.waiting_queue.read().await.contains(&id));
+
+        // Live tasks are still admitted.
+        let live = DownloadTask::new(1, "/l".into(), dir.path().join("l"), 4, Uid::default());
+        let lid = live.id.clone();
+        manager
+            .tasks
+            .write()
+            .await
+            .insert(lid.clone(), Arc::new(Mutex::new(live)));
+        manager
+            .add_to_waiting_queue_with_task_type(&lid, false, false)
+            .await;
+        assert!(manager.waiting_queue.read().await.contains(&lid));
+    }
+
+    #[tokio::test]
+    async fn test_issue192_v4_monitor_drops_cooling_deleting_task() {
+        let dir = TempDir::new().unwrap();
+        let manager = DownloadManager::new(create_mock_user_auth(), dir.path().to_path_buf())
+            .await
+            .unwrap();
+        let mut t = DownloadTask::new(1, "/c".into(), dir.path().join("c"), 4, Uid::default());
+        t.next_retry_at = Some(chrono::Utc::now().timestamp_millis() + 600_000);
+        t.request_delete();
+        let id = t.id.clone();
+        manager
+            .tasks
+            .write()
+            .await
+            .insert(id.clone(), Arc::new(Mutex::new(t)));
+        manager.waiting_queue.write().await.push_back(id.clone());
+        manager.start_waiting_queue_monitor();
+        tokio::time::sleep(std::time::Duration::from_millis(2500)).await;
+        assert!(
+            !manager.waiting_queue.read().await.contains(&id),
+            "cooling check must not resurrect a deleting id"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_issue192_v4_delete_sweeps_late_slot_and_absent_start() {
+        let dir = TempDir::new().unwrap();
+        let manager = DownloadManager::new(create_mock_user_auth(), dir.path().to_path_buf())
+            .await
+            .unwrap();
+        let free_before = manager.task_slot_pool.available_slots().await;
+
+        // A consumer allocated a slot owned by the id but had not yet written slot_id
+        // when delete read the task fields: delete's final sweep must release it.
+        let t = DownloadTask::new(1, "/s".into(), dir.path().join("s"), 4, Uid::default());
+        let id = t.id.clone();
+        manager
+            .tasks
+            .write()
+            .await
+            .insert(id.clone(), Arc::new(Mutex::new(t)));
+        manager.inc_active();
+        manager
+            .task_slot_pool
+            .allocate_fixed_slot_with_priority(
+                &id,
+                false,
+                crate::task_slot_pool::TaskPriority::Normal,
+            )
+            .await
+            .unwrap();
+        manager.delete_task(&id, true).await.unwrap();
+        assert_eq!(manager.task_slot_pool.available_slots().await, free_before);
+        assert_eq!(manager.active_task_count(), 0);
+
+        // start_task/resume_task allocated, then delete removed the task before
+        // start_task_internal ran: the slot must not leak.
+        let ghost = "issue192-v4-ghost";
+        manager
+            .task_slot_pool
+            .allocate_backup_slot(ghost)
+            .await
+            .unwrap();
+        assert!(manager.start_task_internal(ghost).await.is_err());
+        assert_eq!(manager.task_slot_pool.available_slots().await, free_before);
+
+        // start_task on a deleting task: no slot, no enqueue, error.
+        let mut b = DownloadTask::new(1, "/b".into(), dir.path().join("b"), 4, Uid::default());
+        b.request_delete();
+        let bid = b.id.clone();
+        manager
+            .tasks
+            .write()
+            .await
+            .insert(bid.clone(), Arc::new(Mutex::new(b)));
+        assert!(manager.start_task(&bid).await.is_err());
+        assert_eq!(manager.task_slot_pool.available_slots().await, free_before);
+        assert!(!manager.waiting_queue.read().await.contains(&bid));
+        assert!(!manager.cancellation_tokens.read().await.contains_key(&bid));
+
+        // Post-allocation gate used by start_task/resume_task.
+        let live = Arc::new(Mutex::new(DownloadTask::new(
+            1,
+            "/g".into(),
+            dir.path().join("g"),
+            4,
+            Uid::default(),
+        )));
+        let gid = live.lock().await.id.clone();
+        manager
+            .task_slot_pool
+            .allocate_fixed_slot_with_priority(
+                &gid,
+                false,
+                crate::task_slot_pool::TaskPriority::Normal,
+            )
+            .await
+            .unwrap();
+        assert!(manager.abandon_start_if_deleted(&gid, &live).await);
+        assert_eq!(manager.task_slot_pool.available_slots().await, free_before);
+    }
+
+    #[tokio::test]
+    async fn test_issue192_v4_pause_paths_do_not_break_delete_accounting() {
+        let dir = TempDir::new().unwrap();
+        let manager = DownloadManager::new(create_mock_user_auth(), dir.path().to_path_buf())
+            .await
+            .unwrap();
+        // Keeps the counter above 0 so clamped double decrements are visible.
+        let (_o, _ot, _otok) = issue192_task_with_slot(&manager, &dir, "other.bin").await;
+
+        // cancel_task_without_delete during a delete must not decrement.
+        let (id, task, _t) = issue192_task_with_slot(&manager, &dir, "cancel.bin").await;
+        assert_eq!(manager.active_task_count(), 2);
+        task.lock().await.request_delete();
+        manager.cancel_task_without_delete(&id).await;
+        assert_eq!(task.lock().await.status, TaskStatus::Downloading);
+        assert_eq!(manager.active_task_count(), 2);
+        manager.delete_task(&id, true).await.unwrap();
+        assert_eq!(manager.active_task_count(), 1);
+
+        // pause_waiting_tasks between batch pre-mark and per-task delete.
+        let mut p = DownloadTask::new(1, "/p".into(), dir.path().join("p"), 4, Uid::default());
+        let pid = p.id.clone();
+        p.request_delete();
+        let ptask = Arc::new(Mutex::new(p));
+        manager
+            .tasks
+            .write()
+            .await
+            .insert(pid.clone(), ptask.clone());
+        manager.inc_active();
+        assert_eq!(
+            manager
+                .pause_waiting_tasks(std::slice::from_ref(&pid))
+                .await,
+            0
+        );
+        assert_eq!(ptask.lock().await.status, TaskStatus::Pending);
+        manager.delete_task_internal(&pid, true).await.unwrap();
+        assert_eq!(manager.active_task_count(), 1);
+
+        // Preempted backup: delete lands between pause_preempted_task and
+        // add_preempted_backup_to_queue.
+        let (bid, btask, _bt) = issue192_task_with_slot(&manager, &dir, "backup.bin").await;
+        btask.lock().await.is_backup = true;
+        assert_eq!(manager.active_task_count(), 2);
+        manager.pause_preempted_task(&bid).await;
+        btask.lock().await.request_delete();
+        manager.add_preempted_backup_to_queue(&bid).await;
+        assert_eq!(btask.lock().await.status, TaskStatus::Paused);
+        manager.delete_task(&bid, true).await.unwrap();
+        assert_eq!(manager.active_task_count(), 1, "no +1 leak");
+
+        // Without a delete the preempt pair is count-neutral.
+        let (cid, ctask, _ct) = issue192_task_with_slot(&manager, &dir, "backup2.bin").await;
+        ctask.lock().await.is_backup = true;
+        manager.pause_preempted_task(&cid).await;
+        manager.add_preempted_backup_to_queue(&cid).await;
+        assert_eq!(ctask.lock().await.status, TaskStatus::Pending);
+        assert_eq!(manager.active_task_count(), 2);
+
+        // pause_preempted_task on a deleting task is a no-op.
+        ctask.lock().await.mark_downloading();
+        ctask.lock().await.request_delete();
+        manager.pause_preempted_task(&cid).await;
+        assert_eq!(ctask.lock().await.status, TaskStatus::Downloading);
+        assert_eq!(manager.active_task_count(), 2);
+    }
+
+    #[tokio::test]
+    async fn test_issue192_register_cancel_is_not_success() {
+        let dir = TempDir::new().unwrap();
+        let manager = DownloadManager::new(create_mock_user_auth(), dir.path().to_path_buf())
+            .await
+            .unwrap();
+        for delete_intent_only in [false, true] {
+            let task = Arc::new(Mutex::new(DownloadTask::new(
+                1,
+                "/cancel".into(),
+                dir.path().join("cancel"),
+                4,
+                Uid::default(),
+            )));
+            let token = CancellationToken::new();
+            let info = issue192_schedule_info(&manager, task.clone(), token.clone()).await;
+            if delete_intent_only {
+                task.lock().await.request_delete();
+            } else {
+                token.cancel();
+            }
+            assert!(!manager.chunk_scheduler.register_task(info).await.unwrap());
+            assert_eq!(manager.chunk_scheduler.active_task_count().await, 0);
+        }
+    }
+
+    #[tokio::test]
+    async fn test_issue192_detection_loop_is_joined_on_cancel() {
+        let dir = TempDir::new().unwrap();
+        let manager = DownloadManager::new(create_mock_user_auth(), dir.path().to_path_buf())
+            .await
+            .unwrap();
+        let token = CancellationToken::new();
+        let guard = manager
+            .chunk_scheduler
+            .track_worker("detection", &token)
+            .unwrap();
+        let (dropped_tx, dropped_rx) = tokio::sync::oneshot::channel();
+        struct OnDrop(Option<tokio::sync::oneshot::Sender<()>>);
+        impl Drop for OnDrop {
+            fn drop(&mut self) {
+                let _ = self.0.take().unwrap().send(());
+            }
+        }
+        let cleanup = OnDrop(Some(dropped_tx));
+        let handle = tokio::spawn(async move {
+            let _cleanup = cleanup;
+            std::future::pending::<()>().await;
+        });
+        DownloadManager::join_detection_loop(guard, handle, token.clone());
+        token.cancel();
+        tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            manager.chunk_scheduler.cancel_task_and_wait("detection"),
+        )
+        .await
+        .unwrap();
+        dropped_rx.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn test_issue192_single_and_batch_delete_join_late_worker() {
+        for batch in [false, true] {
+            let dir = TempDir::new().unwrap();
+            let manager = Arc::new(
+                DownloadManager::new(create_mock_user_auth(), dir.path().to_path_buf())
+                    .await
+                    .unwrap(),
+            );
+            let path = dir.path().join("late.bin");
+            let mut task =
+                DownloadTask::new(1, "/late.bin".into(), path.clone(), 4, Uid::default());
+            task.status = TaskStatus::Paused;
+            let id = task.id.clone();
+            let temp_path = crate::downloader::engine::build_download_temp_path(&path, &id);
+            tokio::fs::write(&temp_path, b"old progress").await.unwrap();
+            manager
+                .tasks
+                .write()
+                .await
+                .insert(id.clone(), Arc::new(Mutex::new(task)));
+            let token = CancellationToken::new();
+            manager
+                .cancellation_tokens
+                .write()
+                .await
+                .insert(id.clone(), token.clone());
+            let guard = manager.chunk_scheduler.track_worker(&id, &token).unwrap();
+            let (release_tx, release_rx) = tokio::sync::oneshot::channel();
+            let late_path = temp_path.clone();
+            let worker = tokio::spawn(async move {
+                let _guard = guard;
+                release_rx.await.unwrap();
+                let mut file = tokio::fs::File::create(late_path).await.unwrap();
+                tokio::io::AsyncWriteExt::write_all(&mut file, b"late")
+                    .await
+                    .unwrap();
+                tokio::io::AsyncWriteExt::flush(&mut file).await.unwrap();
+            });
+            let delete = async {
+                if batch {
+                    assert_eq!(
+                        manager
+                            .batch_delete_tasks(std::slice::from_ref(&id), false)
+                            .await,
+                        (1, 0)
+                    );
+                } else {
+                    manager.delete_task(&id, false).await.unwrap();
+                }
+            };
+            tokio::pin!(delete);
+            // Old code returns after 100ms, without waiting for the held worker.
+            assert!(
+                tokio::time::timeout(std::time::Duration::from_millis(250), &mut delete)
+                    .await
+                    .is_err()
+            );
+            assert!(token.is_cancelled());
+            assert!(
+                temp_path.exists(),
+                "cleanup ran while a writer was still alive"
+            );
+            assert!(
+                manager
+                    .chunk_scheduler
+                    .track_worker(&id, &CancellationToken::new())
+                    .is_none(),
+                "closed tracker admitted a late worker"
+            );
+            release_tx.send(()).unwrap();
+            tokio::time::timeout(std::time::Duration::from_secs(3), delete)
+                .await
+                .unwrap();
+            worker.await.unwrap();
+            assert!(!temp_path.exists());
+            assert!(manager.get_task(&id).await.is_none());
+            // Reusing the id for a fresh generation must not inherit a closed tracker.
+            assert!(manager
+                .chunk_scheduler
+                .track_worker(&id, &CancellationToken::new())
+                .is_some());
+        }
+    }
+
+    #[tokio::test]
+    async fn test_issue192_delete_false_preserves_completed_file() {
+        for batch in [false, true] {
+            let dir = TempDir::new().unwrap();
+            let manager = DownloadManager::new(create_mock_user_auth(), dir.path().to_path_buf())
+                .await
+                .unwrap();
+            let path = dir.path().join("complete.bin");
+            let mut task =
+                DownloadTask::new(1, "/complete.bin".into(), path.clone(), 5, Uid::default());
+            task.status = TaskStatus::Completed;
+            let id = task.id.clone();
+            let temp_path = crate::downloader::engine::build_download_temp_path(&path, &id);
+            tokio::fs::write(&path, b"final").await.unwrap();
+            tokio::fs::write(&temp_path, b"stale").await.unwrap();
+            manager
+                .tasks
+                .write()
+                .await
+                .insert(id.clone(), Arc::new(Mutex::new(task)));
+            if batch {
+                assert_eq!(manager.batch_delete_tasks(&[id], false).await, (1, 0));
+            } else {
+                manager.delete_task(&id, false).await.unwrap();
+            }
+            assert_eq!(tokio::fs::read(path).await.unwrap(), b"final");
+            assert!(!temp_path.exists());
+        }
+    }
+
+    /// 覆盖下载任务在排队 / 暂停 / 失败时被删除：无论 delete_file 取值，
+    /// 正式路径上的原文件都必须保留，只清理本任务的临时文件
+    #[tokio::test]
+    async fn test_delete_unfinished_overwrite_task_preserves_original_file() {
+        for status in [TaskStatus::Pending, TaskStatus::Paused, TaskStatus::Failed] {
+            for batch in [false, true] {
+                for delete_file in [false, true] {
+                    let dir = TempDir::new().unwrap();
+                    let manager =
+                        DownloadManager::new(create_mock_user_auth(), dir.path().to_path_buf())
+                            .await
+                            .unwrap();
+                    let path = dir.path().join("original.bin");
+                    tokio::fs::write(&path, b"user-original").await.unwrap();
+                    let mut task = DownloadTask::new(
+                        1,
+                        "/original.bin".into(),
+                        path.clone(),
+                        4,
+                        Uid::default(),
+                    );
+                    task.status = status.clone();
+                    let id = task.id.clone();
+                    let own_temp = crate::downloader::engine::build_download_temp_path(&path, &id);
+                    tokio::fs::write(&own_temp, b"new-").await.unwrap();
+                    let legacy = crate::downloader::engine::build_legacy_download_temp_path(&path);
+                    tokio::fs::write(&legacy, b"legacy").await.unwrap();
+                    manager
+                        .tasks
+                        .write()
+                        .await
+                        .insert(id.clone(), Arc::new(Mutex::new(task)));
+
+                    if batch {
+                        assert_eq!(manager.batch_delete_tasks(&[id], delete_file).await, (1, 0));
+                    } else {
+                        manager.delete_task(&id, delete_file).await.unwrap();
+                    }
+
+                    assert_eq!(
+                        tokio::fs::read(&path).await.unwrap(),
+                        b"user-original",
+                        "status={status:?} batch={batch} delete_file={delete_file}"
+                    );
+                    assert!(!own_temp.exists());
+                    assert_eq!(tokio::fs::read(&legacy).await.unwrap(), b"legacy");
+                }
+            }
+        }
+    }
+
+    /// 带断点进度的未完成任务：旧版临时文件会在恢复时被接管，删除任务时一并清理；
+    /// 正式路径上的原文件仍然保留
+    #[tokio::test]
+    async fn test_delete_task_with_progress_removes_adoptable_legacy_temp() {
+        for batch in [false, true] {
+            let dir = TempDir::new().unwrap();
+            let manager = DownloadManager::new(create_mock_user_auth(), dir.path().to_path_buf())
+                .await
+                .unwrap();
+            let path = dir.path().join("upgrade.bin");
+            tokio::fs::write(&path, b"user-original").await.unwrap();
+            let legacy = crate::downloader::engine::build_legacy_download_temp_path(&path);
+            tokio::fs::write(&legacy, b"legacy-progress").await.unwrap();
+            let mut task =
+                DownloadTask::new(1, "/upgrade.bin".into(), path.clone(), 16, Uid::default());
+            task.status = TaskStatus::Paused;
+            task.downloaded_size = 8;
+            let id = task.id.clone();
+            manager
+                .tasks
+                .write()
+                .await
+                .insert(id.clone(), Arc::new(Mutex::new(task)));
+
+            if batch {
+                assert_eq!(manager.batch_delete_tasks(&[id], false).await, (1, 0));
+            } else {
+                manager.delete_task(&id, false).await.unwrap();
+            }
+
+            assert!(!legacy.exists());
+            assert_eq!(tokio::fs::read(&path).await.unwrap(), b"user-original");
+        }
+    }
+
+    /// 加密下载在下载完成、解密提交前被删除：`<uuid>.dat` 中间文件是本任务产物，
+    /// 即使 delete_file=false 也要清理，不能遗留在磁盘上
+    #[tokio::test]
+    async fn test_delete_unfinished_encrypted_task_removes_intermediate() {
+        // (状态, 是否已收尾)：Decrypting 必然已收尾；暂停/失败要靠 output_finalized 认领
+        for (status, finalized) in [
+            (TaskStatus::Decrypting, false),
+            (TaskStatus::Paused, true),
+            (TaskStatus::Failed, true),
+        ] {
+            let dir = TempDir::new().unwrap();
+            let manager = DownloadManager::new(create_mock_user_auth(), dir.path().to_path_buf())
+                .await
+                .unwrap();
+            let path = dir.path().join(format!(
+                "{}{}",
+                uuid::Uuid::new_v4(),
+                crate::encryption::ENCRYPTED_FILE_EXTENSION
+            ));
+            tokio::fs::write(&path, b"ciphertext").await.unwrap();
+            let mut task =
+                DownloadTask::new(1, "/enc.dat".into(), path.clone(), 10, Uid::default());
+            task.status = status.clone();
+            task.is_encrypted = true;
+            task.output_finalized = finalized;
+            let id = task.id.clone();
+            manager
+                .tasks
+                .write()
+                .await
+                .insert(id.clone(), Arc::new(Mutex::new(task)));
+
+            manager.delete_task(&id, false).await.unwrap();
+
+            assert!(!path.exists(), "status={status:?}");
+        }
+    }
+
+    /// 正式路径上已有用户自己的 `<uuid>.dat`，任务还没收尾（没写过正式路径）：
+    /// 不论任务是否加密，删除任务都不得碰它
+    #[tokio::test]
+    async fn test_delete_task_keeps_user_file_with_encrypted_name() {
+        for (status, is_encrypted) in [
+            (TaskStatus::Pending, true),
+            (TaskStatus::Downloading, true),
+            (TaskStatus::Paused, true),
+            (TaskStatus::Failed, true),
+            (TaskStatus::Paused, false),
+        ] {
+            let dir = TempDir::new().unwrap();
+            let manager = DownloadManager::new(create_mock_user_auth(), dir.path().to_path_buf())
+                .await
+                .unwrap();
+            let path = dir.path().join(format!(
+                "{}{}",
+                uuid::Uuid::new_v4(),
+                crate::encryption::ENCRYPTED_FILE_EXTENSION
+            ));
+            tokio::fs::write(&path, b"user-own").await.unwrap();
+            let mut task =
+                DownloadTask::new(1, "/enc.dat".into(), path.clone(), 10, Uid::default());
+            task.status = status.clone();
+            task.is_encrypted = is_encrypted;
+            let id = task.id.clone();
+            manager
+                .tasks
+                .write()
+                .await
+                .insert(id.clone(), Arc::new(Mutex::new(task)));
+
+            manager.delete_task(&id, false).await.unwrap();
+
+            assert_eq!(
+                tokio::fs::read(&path).await.unwrap(),
+                b"user-own",
+                "status={status:?} is_encrypted={is_encrypted}"
+            );
+        }
+    }
+
+    /// 正式文件删不掉（被占用等）：任务照样移除、临时文件照样清理，最后返回错误
+    #[tokio::test]
+    async fn test_delete_task_continues_cleanup_when_file_removal_fails() {
+        let dir = TempDir::new().unwrap();
+        let manager = DownloadManager::new(create_mock_user_auth(), dir.path().to_path_buf())
+            .await
+            .unwrap();
+        // 目录无法被 remove_file 删除，用它模拟删除失败
+        let path = dir.path().join("locked.bin");
+        std::fs::create_dir(&path).unwrap();
+        let mut task = DownloadTask::new(1, "/locked.bin".into(), path.clone(), 4, Uid::default());
+        task.status = TaskStatus::Completed;
+        let id = task.id.clone();
+        let own_temp = crate::downloader::engine::build_download_temp_path(&path, &id);
+        tokio::fs::write(&own_temp, b"tmp").await.unwrap();
+        manager
+            .tasks
+            .write()
+            .await
+            .insert(id.clone(), Arc::new(Mutex::new(task)));
+
+        let err = manager.delete_task(&id, true).await.unwrap_err();
+
+        assert!(format!("{err:#}").contains("任务已删除"), "{err:#}");
+        assert!(manager.get_task(&id).await.is_none());
+        assert!(!own_temp.exists());
+    }
+
+    #[tokio::test]
+    async fn test_delete_completed_task_with_delete_file_removes_file() {
+        let dir = TempDir::new().unwrap();
+        let manager = DownloadManager::new(create_mock_user_auth(), dir.path().to_path_buf())
+            .await
+            .unwrap();
+        let path = dir.path().join("done.bin");
+        tokio::fs::write(&path, b"done").await.unwrap();
+        let mut task = DownloadTask::new(1, "/done.bin".into(), path.clone(), 4, Uid::default());
+        task.status = TaskStatus::Completed;
+        let id = task.id.clone();
+        manager
+            .tasks
+            .write()
+            .await
+            .insert(id.clone(), Arc::new(Mutex::new(task)));
+        manager.delete_task(&id, true).await.unwrap();
+        assert!(!path.exists());
+    }
+
+    #[tokio::test]
+    async fn test_clear_failed_preserves_original_file() {
+        let dir = TempDir::new().unwrap();
+        let manager = DownloadManager::new(create_mock_user_auth(), dir.path().to_path_buf())
+            .await
+            .unwrap();
+        let path = dir.path().join("failed.bin");
+        tokio::fs::write(&path, b"user-original").await.unwrap();
+        let mut task = DownloadTask::new(1, "/failed.bin".into(), path.clone(), 4, Uid::default());
+        task.status = TaskStatus::Failed;
+        let id = task.id.clone();
+        let own_temp = crate::downloader::engine::build_download_temp_path(&path, &id);
+        tokio::fs::write(&own_temp, b"part").await.unwrap();
+        manager
+            .tasks
+            .write()
+            .await
+            .insert(id.clone(), Arc::new(Mutex::new(task)));
+
+        assert_eq!(manager.clear_failed().await, 1);
+        assert_eq!(tokio::fs::read(&path).await.unwrap(), b"user-original");
+        assert!(!own_temp.exists());
+    }
+
+    #[tokio::test]
+    async fn test_issue192_tracking_allows_resume_and_retry_generations() {
+        let dir = TempDir::new().unwrap();
+        let manager = DownloadManager::new(create_mock_user_auth(), dir.path().to_path_buf())
+            .await
+            .unwrap();
+        let old_token = CancellationToken::new();
+        let old_guard = manager
+            .chunk_scheduler
+            .track_worker("generation", &old_token)
+            .unwrap();
+        old_token.cancel(); // pause/auto-requeue; the old worker has not exited yet
+        let new_token = CancellationToken::new();
+        let new_guard = manager
+            .chunk_scheduler
+            .track_worker("generation", &new_token)
+            .unwrap();
+        assert!(manager
+            .chunk_scheduler
+            .track_worker("generation", &old_token)
+            .is_none());
+        drop(old_guard);
+        drop(new_guard);
+        assert!(manager
+            .chunk_scheduler
+            .track_worker("generation", &new_token)
+            .is_some());
     }
 }
 
