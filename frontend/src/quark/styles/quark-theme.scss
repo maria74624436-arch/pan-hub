@@ -1,0 +1,133 @@
+// 夸克页面主题。
+// 合并到百度前端后，除 --q-* 变量外的所有规则都只作用于夸克页面：
+// - .quark-app：夸克页面根节点（QuarkGate）
+// - .quark-overlay：挂载到 body 的夸克弹窗（el-dialog 的 class）
+// 不能写成全局规则，否则会改变百度页面的 Element Plus 主色、对话框、表格等样式。
+:root {
+  --q-bg: #f3f6fb;
+  --q-surface: #ffffff;
+  --q-surface-muted: #f8fafc;
+  --q-surface-hover: #f1f5fe;
+  --q-border: #e5eaf3;
+  --q-border-strong: #d5deec;
+
+  --q-primary: #2563eb;
+  --q-primary-hover: #1d4ed8;
+  --q-primary-soft: #eff6ff;
+  --q-primary-ring: rgba(37, 99, 235, 0.16);
+
+  --q-success: #16a34a;
+  --q-success-soft: #f0fdf4;
+  --q-warning: #d97706;
+  --q-warning-soft: #fffbeb;
+  --q-danger: #dc2626;
+  --q-danger-soft: #fef2f2;
+  --q-purple: #7c3aed;
+  --q-purple-soft: #f5f3ff;
+
+  --q-text: #0f172a;
+  --q-text-secondary: #475569;
+  --q-text-muted: #94a3b8;
+
+  --q-radius-sm: 8px;
+  --q-radius-md: 12px;
+  --q-radius-lg: 16px;
+  --q-radius-full: 9999px;
+
+  --q-shadow-xs: 0 1px 2px rgba(15, 23, 42, 0.04);
+  --q-shadow-sm: 0 2px 8px rgba(15, 23, 42, 0.05), 0 1px 2px rgba(15, 23, 42, 0.03);
+  --q-shadow-md: 0 8px 24px rgba(15, 23, 42, 0.08), 0 2px 6px rgba(15, 23, 42, 0.04);
+}
+
+.quark-app,
+.quark-overlay {
+  --el-color-primary: #2563eb;
+  --el-color-primary-light-3: #60a5fa;
+  --el-color-primary-light-5: #93c5fd;
+  --el-color-primary-light-7: #bfdbfe;
+  --el-color-primary-light-8: #dbeafe;
+  --el-color-primary-light-9: #eff6ff;
+  --el-color-primary-dark-2: #1d4ed8;
+  --el-border-radius-base: 8px;
+  --el-border-color-lighter: #e5eaf3;
+}
+
+// 原先写在 body 上的页面底色和字体，只给夸克页面根节点
+.quark-app {
+  min-height: 100vh;
+  background-color: var(--q-bg);
+  color: var(--q-text);
+  font-family: -apple-system, BlinkMacSystemFont, 'Inter', 'PingFang SC', 'Hiragino Sans GB',
+    'Microsoft YaHei', 'Noto Sans SC', sans-serif;
+}
+
+.quark-app,
+.quark-overlay {
+  .tabular-nums {
+    font-variant-numeric: tabular-nums;
+  }
+
+  // Refined Element Plus visual polish
+  // 夸克弹窗挂在 body 上，class 落在 .el-dialog 自身
+  .el-dialog,
+  &.el-dialog {
+    border-radius: var(--q-radius-lg) !important;
+    overflow: hidden;
+    box-shadow: 0 20px 50px rgba(15, 23, 42, 0.16) !important;
+
+    .el-dialog__header {
+      padding: 20px 24px 14px;
+      margin-right: 0;
+      border-bottom: 1px solid var(--q-border);
+
+      .el-dialog__title {
+        font-size: 16px;
+        font-weight: 600;
+        color: var(--q-text);
+      }
+    }
+
+    .el-dialog__body {
+      padding: 20px 24px;
+    }
+
+    .el-dialog__footer {
+      padding: 14px 24px 18px;
+      border-top: 1px solid var(--q-border);
+      background: var(--q-surface-muted);
+    }
+  }
+
+  .el-card {
+    border-radius: var(--q-radius-lg) !important;
+    border-color: var(--q-border) !important;
+    box-shadow: var(--q-shadow-xs);
+  }
+
+  .el-button {
+    font-weight: 500;
+  }
+
+  .el-table {
+    --el-table-border-color: var(--q-border);
+    --el-table-header-bg-color: var(--q-surface-muted);
+    --el-table-row-hover-bg-color: var(--q-surface-hover);
+    --el-table-header-text-color: var(--q-text-secondary);
+    --el-table-text-color: var(--q-text);
+
+    th.el-table__cell {
+      font-weight: 600;
+      font-size: 12px;
+      letter-spacing: 0.02em;
+    }
+  }
+
+  .el-alert {
+    border-radius: var(--q-radius-md) !important;
+  }
+
+  .el-tag {
+    border-radius: 6px;
+    font-weight: 500;
+  }
+}

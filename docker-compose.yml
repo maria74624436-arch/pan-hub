@@ -1,0 +1,42 @@
+services:
+  baidu-netdisk:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: baidu-netdisk-rust
+    image: baidu-netdisk-rust:latest
+    # 本地缺失镜像时用 Dockerfile 构建，而不是去 registry 拉取
+    pull_policy: build
+    ports:
+      # 宿主(对外):容器(app 监听 18888，不改)
+      - "7917:18888"
+    volumes:
+      # 配置和运行数据保留在 /root/baidupcs，下载文件存放在 /mnt/storage
+      # 配置文件挂载
+      - /root/baidupcs/config:/app/config
+      # 下载目录挂载
+      - /mnt/storage/downloads:/app/downloads
+      # 会话数据挂载
+      - /root/baidupcs/data:/app/data
+      # 日志目录挂载
+      - /root/baidupcs/logs:/app/logs
+      # WAL 目录挂载
+      - /root/baidupcs/wal:/app/wal
+    environment:
+      - RUST_LOG=info
+      - RUST_BACKTRACE=1
+      # 时区：分享同步的「每日定时 / Cron 表达式」按此时区计算，未设置时为 UTC
+      - TZ=Asia/Taipei
+    restart: unless-stopped
+    # 关机时最多等在途请求 5 秒，再刷写百度数据；整体上限 55 秒。
+    # Docker 默认只等 10 秒就强杀，这里留 60 秒
+    stop_grace_period: 60s
+    healthcheck:
+      # start_period: 30s - 给 Rust 应用足够的启动时间（初始化 AppState、加载会话等）
+      # timeout: 5s - 增加超时时间，避免启动阶段的慢响应导致失败
+      test: ["CMD", "curl", "-f", "http://localhost:18888/health"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 30s
+
