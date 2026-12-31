@@ -1,6 +1,6 @@
 //! Location changes replace an empty manager under the account write lease.
 //! Existing files are never moved, adopted or removed.
-use super::{AccountPool, Index, LEGACY};
+use super::{AccountPool, Index, PoolState, Saved, LEGACY};
 use crate::quark::{
     manager::Manager,
     storage::{self, Store},
@@ -33,6 +33,101 @@ impl AccountPool {
         }
     }
 
+    /// Accounts can share output directories only when their workspaces live elsewhere.
+    fn shared_root(&self) -> Option<&Path> {
+        self.work_root.as_ref().and(self.location_root.as_deref())
+    }
+
+    /// Opens the store of a download root with the workspace layout that applies to it.
+    pub(super) fn open_output(&self, root: &Path, credential_ref: &str) -> Result<Store> {
+        match (&self.work_root, &self.location_root) {
+            (Some(work), Some(allowed)) if root.starts_with(allowed) => {
+                Store::open_shared(root, work, credential_ref)
+            }
+            _ => Store::open(root),
+        }
+    }
+
+    /// Where a newly added account downloads: the shared directory, or its private one.
+    pub(super) fn new_account_root(&self) -> Option<PathBuf> {
+        self.shared_root().map(Path::to_path_buf)
+    }
+
+    /// Accounts that never chose a directory move from their private default to the shared one.
+    /// An account that still has tasks keeps its directory, so no record or partial download is
+    /// lost; it moves on a later start once they were removed. Files are never moved.
+    pub(super) async fn adopt_shared_root(&self, state: &mut PoolState) -> Result<()> {
+        let Some(shared) = self.shared_root().map(Path::to_path_buf) else {
+            return Ok(());
+        };
+        let mut index = state.index.clone();
+        let mut changed = false;
+        for saved in &mut index.accounts {
+            if saved.download_root.is_some() {
+                continue;
+            }
+            match self.prepare_shared_root(saved, &shared).await {
+                Ok(true) => {
+                    saved.download_root = Some(shared.clone());
+                    changed = true;
+                }
+                Ok(false) => tracing::info!(
+                    account = %saved.id.get(..12).unwrap_or(&saved.id),
+                    "account keeps its private download directory until its tasks are removed"
+                ),
+                Err(error) => tracing::warn!(
+                    account = %saved.id.get(..12).unwrap_or(&saved.id),
+                    %error,
+                    "account keeps its private download directory"
+                ),
+            }
+        }
+        if changed {
+            // The new workspaces are already bound, so a crash before this write is harmless.
+            storage::atomic_json(&self.root.join("accounts.json"), &index)?;
+            state.index = index;
+        }
+        Ok(())
+    }
+
+    /// Creates and binds the account's workspace for the shared root. False if it has tasks.
+    async fn prepare_shared_root(&self, saved: &Saved, shared: &Path) -> Result<bool> {
+        let (credential_ref, binding) = if saved.id == LEGACY {
+            let legacy = &self.legacy;
+            if !legacy.entries.lock().await.is_empty() || !legacy.store.groups().is_empty() {
+                return Ok(false);
+            }
+            (
+                legacy.credential_ref.clone(),
+                legacy.store.account_binding()?,
+            )
+        } else {
+            let credential_ref = format!("quark:{}", saved.id);
+            let store = Store::open(&self.default_download_root(&saved.id))?;
+            if !store.load_all(&credential_ref)?.is_empty() || !store.groups().is_empty() {
+                return Ok(false);
+            }
+            let binding = store.account_binding()?;
+            (credential_ref, binding)
+        };
+        if binding.as_ref().map(|(_, id)| id) != saved.profile.as_ref().map(|p| &p.fingerprint) {
+            return Err(Error::Integrity(
+                "saved task identity does not match account index".into(),
+            ));
+        }
+        let store = self.open_output(shared, &credential_ref)?;
+        if store
+            .account_binding()?
+            .is_some_and(|existing| Some(&existing) != binding.as_ref())
+        {
+            return Err(Error::Conflict("该目录已绑定其他账号".into()));
+        }
+        if let Some((key, fingerprint)) = binding {
+            store.bind_account(&key, &fingerprint)?;
+        }
+        Ok(true)
+    }
+
     fn validate_location(&self, path: &Path) -> Result<()> {
         let allowed = self
             .location_root
@@ -43,7 +138,7 @@ impl AccountPool {
             || path.as_os_str().len() > 4096
             || path.components().any(|part| match part {
                 Component::RootDir => false,
-                Component::Normal(name) => name == ".quark-work",
+                Component::Normal(name) => name == ".quark-work" || name == storage::PARTIAL_DIR,
                 _ => true,
             })
         {
@@ -83,7 +178,8 @@ impl AccountPool {
             };
             self.validate_location(path)?;
             for other in &index.accounts {
-                if account.id != other.id
+                if self.shared_root().is_none()
+                    && account.id != other.id
                     && overlaps(
                         path,
                         other
@@ -134,7 +230,7 @@ impl AccountPool {
                 .download_root = Some(path.clone());
             self.validate_locations(&index)?;
             // Verify binding and emptiness before Manager::open can recover checkpoints.
-            let store = Store::open(&path)?;
+            let store = self.open_output(&path, &old.credential_ref)?;
             let binding = old.store.account_binding()?;
             let destination_binding = store.account_binding()?;
             if destination_binding.is_some() && destination_binding != binding {
@@ -148,9 +244,8 @@ impl AccountPool {
             if let Some((key, fingerprint)) = binding {
                 store.bind_account(&key, &fingerprint)?;
             }
-            drop(store);
-            let mut manager = Manager::open_with_workers(
-                &path,
+            let mut manager = Manager::open_store(
+                store,
                 old.api.clone(),
                 old.credential_ref.clone(),
                 old.runtime().configured_file_workers,

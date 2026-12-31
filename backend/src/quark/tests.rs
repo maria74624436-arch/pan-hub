@@ -668,7 +668,14 @@ async fn restart_checks_completed_files_quickly_and_verification_rehashes_them()
     assert!(error.contains("mismatch"), "{error}");
     assert_eq!(record(dir.path(), &id).status, Status::Failed);
     assert_eq!(f.state.resolves.load(Ordering::SeqCst), 1);
-    // The checkpoint is the same edited inode, so a retry downloads the file again.
+    // The changed file may hold the user's edits: a retry never deletes it.
+    m.resume(&id).await.unwrap();
+    let task = terminal(&m, &id).await;
+    assert_eq!(task.status, Status::Failed);
+    assert!(task.error.unwrap().contains("not this task's publication"));
+    assert_ne!(fs::read(&path).unwrap(), original);
+    // Once it is moved away, the file is downloaded again.
+    fs::remove_file(&path).unwrap();
     m.resume(&id).await.unwrap();
     assert_eq!(terminal(&m, &id).await.status, Status::Completed);
     assert_eq!(fs::read(&path).unwrap(), original);
@@ -680,7 +687,7 @@ async fn restart_checks_completed_files_quickly_and_verification_rehashes_them()
     m.shutdown().await.unwrap();
 }
 #[tokio::test]
-async fn restart_fails_removed_or_replaced_completed_files_and_retry_republishes() {
+async fn restart_fails_removed_or_replaced_completed_files_and_retry_downloads_again() {
     let f = fixture(10000).await;
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("test.bin");
@@ -701,32 +708,38 @@ async fn restart_fails_removed_or_replaced_completed_files_and_retry_republishes
     let m = manager(dir.path(), &f).await;
     assert_eq!(m.get(&id).await.unwrap().status, Status::Failed);
     assert!(!path.exists());
-    // Retrying republishes from the verified checkpoint data without downloading again.
+    // The download data was dropped at publication, so a retry downloads the file again.
+    let part = dir.path().join(".quark-work").join(&id).join("data.part");
+    assert!(!part.exists());
     m.resume(&id).await.unwrap();
     assert_eq!(terminal(&m, &id).await.status, Status::Completed);
     assert_eq!(fs::read(&path).unwrap(), original);
-    assert_eq!(f.state.resolves.load(Ordering::SeqCst), 1);
+    assert_eq!(f.state.resolves.load(Ordering::SeqCst), 2);
     m.shutdown().await.unwrap();
     drop(m);
-    // A different file of identical content in its place is not this task's publication.
+    // Someone else's file in its place is not this task's publication.
     fs::remove_file(&path).unwrap();
-    fs::write(&path, &original).unwrap();
+    fs::write(&path, b"other").unwrap();
     let m = manager(dir.path(), &f).await;
     let task = m.get(&id).await.unwrap();
     assert_eq!(task.status, Status::Failed);
-    assert!(task.error.unwrap().contains("not this task's publication"));
+    assert!(task.error.unwrap().contains("length differs"));
     // A retry never touches someone else's file.
     m.resume(&id).await.unwrap();
     let task = terminal(&m, &id).await;
     assert_eq!(task.status, Status::Failed);
     assert!(task.error.unwrap().contains("not this task's publication"));
-    assert!(storage::regular(&path).unwrap());
-    assert!(storage::regular(&dir.path().join(".quark-work").join(&id).join("data.part")).unwrap());
-    assert_eq!(f.state.resolves.load(Ordering::SeqCst), 1);
+    assert_eq!(fs::read(&path).unwrap(), b"other");
+    assert_eq!(f.state.resolves.load(Ordering::SeqCst), 2);
+    // A copy restored with the original content is accepted without downloading.
+    fs::write(&path, &original).unwrap();
+    m.resume(&id).await.unwrap();
+    assert_eq!(terminal(&m, &id).await.status, Status::Completed);
+    assert_eq!(f.state.resolves.load(Ordering::SeqCst), 2);
     m.shutdown().await.unwrap();
 }
 #[tokio::test]
-async fn retry_downloads_again_when_checkpoint_data_is_gone() {
+async fn restart_drops_download_data_left_by_a_crash_or_an_older_version() {
     let f = fixture(10000).await;
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("test.bin");
@@ -736,16 +749,13 @@ async fn retry_downloads_again_when_checkpoint_data_is_gone() {
     let original = fs::read(&path).unwrap();
     m.shutdown().await.unwrap();
     drop(m);
-    fs::remove_file(&path).unwrap();
-    fs::remove_file(dir.path().join(".quark-work").join(&id).join("data.part")).unwrap();
+    let part = dir.path().join(".quark-work").join(&id).join("data.part");
+    fs::hard_link(&path, &part).unwrap();
     let m = manager(dir.path(), &f).await;
-    let task = m.get(&id).await.unwrap();
-    assert_eq!(task.status, Status::Failed);
-    assert!(task.error.unwrap().contains("checkpoint data is missing"));
-    m.resume(&id).await.unwrap();
-    assert_eq!(terminal(&m, &id).await.status, Status::Completed);
+    assert_eq!(m.get(&id).await.unwrap().status, Status::Completed);
+    assert!(!part.exists());
     assert_eq!(fs::read(&path).unwrap(), original);
-    assert_eq!(f.state.resolves.load(Ordering::SeqCst), 2);
+    assert_eq!(f.state.resolves.load(Ordering::SeqCst), 1);
     m.shutdown().await.unwrap();
 }
 #[tokio::test]

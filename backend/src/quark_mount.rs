@@ -463,6 +463,7 @@ async fn initialize(
         manager.clone(),
         &config.accounts_root,
         config.locations_root.as_deref(),
+        config.work_root.as_deref(),
     )
     .await
     {

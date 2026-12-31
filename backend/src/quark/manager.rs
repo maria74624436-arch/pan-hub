@@ -195,6 +195,9 @@ impl Manager {
                     record.status = Status::Failed;
                     record.error = Some(e.to_string());
                     damaged.push((index, gone, matches!(e, Error::Storage)));
+                } else if let Err(error) = store.remove_data(&record.id) {
+                    // Normally dropped at publication; this catches crashes and older versions.
+                    tracing::warn!(id = %record.id, %error, "could not remove download data");
                 }
             } else if record.receipt.is_some()
                 && matches!(record.status, Status::Pending | Status::Downloading)

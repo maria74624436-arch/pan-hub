@@ -76,6 +76,8 @@ pub struct AccountPool {
     root: PathBuf,
     legacy: Arc<Manager>,
     location_root: Option<PathBuf>,
+    /// Keeps task ledgers outside `location_root`, which lets accounts share it.
+    work_root: Option<PathBuf>,
     _lock: File,
     pub(super) changed: watch::Sender<u64>,
     /// Periodic check results (id → expired) for accounts not loaded into a manager.
@@ -142,19 +144,22 @@ fn check_expected(index: &Index, expected: Option<&str>) -> Result<()> {
 }
 impl AccountPool {
     pub async fn open(legacy: Arc<Manager>, root: &Path) -> Result<Arc<Self>> {
-        Self::open_with_locations(legacy, root, None).await
+        Self::open_with_locations(legacy, root, None, None).await
     }
     pub async fn open_with_locations(
         legacy: Arc<Manager>,
         root: &Path,
         location_root: Option<&Path>,
+        work_root: Option<&Path>,
     ) -> Result<Arc<Self>> {
         let mut pool = Self::initialize(legacy, root)?;
-        Arc::get_mut(&mut pool).ok_or(Error::Storage)?.location_root =
-            location_root.map(|path| path.canonicalize()).transpose()?;
+        let inner = Arc::get_mut(&mut pool).ok_or(Error::Storage)?;
+        inner.location_root = location_root.map(|path| path.canonicalize()).transpose()?;
+        inner.work_root = work_root.map(Path::to_path_buf);
         pool.validate_locations(&pool.state.read().await.index)?;
         {
             let mut state = pool.state.write().await;
+            pool.adopt_shared_root(&mut state).await?;
             if state
                 .index
                 .accounts
@@ -255,6 +260,7 @@ impl AccountPool {
             root: root.clone(),
             legacy: legacy.clone(),
             location_root: None,
+            work_root: None,
             _lock: lock,
             changed,
             health: Default::default(),
@@ -432,8 +438,9 @@ impl AccountPool {
             )
         };
         let default_root = directory.join("downloads");
-        let mut m = Manager::open_with_workers(
-            download_root.unwrap_or(&default_root),
+        let store = self.open_output(download_root.unwrap_or(&default_root), &credential_ref)?;
+        let mut m = Manager::open_store(
+            store,
             api,
             credential_ref,
             self.legacy.runtime().configured_file_workers,
@@ -513,7 +520,8 @@ impl AccountPool {
         } else if state.index.accounts.iter().any(|a| a.id == id) {
             self.load(state, &id).await?
         } else {
-            self.open_manager(&id, None).await?
+            self.open_manager(&id, self.new_account_root().as_deref())
+                .await?
         };
         // A successful candidate cannot adopt another account's existing checkpoint root.
         if target
@@ -537,6 +545,12 @@ impl AccountPool {
         target
             .store
             .bind_account(&target.credential_ref, &profile.fingerprint)?;
+        if id == LEGACY && !Arc::ptr_eq(&target, &self.legacy) {
+            // The original workspace is opened first on every start and must name the same account.
+            self.legacy
+                .store
+                .bind_account(&self.legacy.credential_ref, &profile.fingerprint)?;
+        }
         *target.account_cache.lock().await = None;
         let mut index = state.index.clone();
         for saved in &mut index.accounts {
@@ -560,7 +574,7 @@ impl AccountPool {
             index.accounts.push(Saved {
                 id: id.clone(),
                 profile: Some(profile.clone()),
-                download_root: None,
+                download_root: self.new_account_root(),
             });
         }
         // Keep ownership of private locks even if the later index fsync fails; retry can reuse it.

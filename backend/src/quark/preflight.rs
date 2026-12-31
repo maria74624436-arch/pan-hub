@@ -4,17 +4,15 @@
 //! Opening the pool would otherwise create an empty session, an account index or a workspace
 //! when a mount is missing, so every expected file and directory is checked here first.
 //! Nothing in this module creates, locks, renames or writes anything.
-use sha2::{Digest, Sha256};
 use std::{
     fs,
-    os::unix::ffi::OsStrExt,
     path::{Path, PathBuf},
 };
 
 use super::{
     accounts::{Index, LEGACY as LEGACY_ID},
     api::QuarkApi,
-    storage::Store,
+    storage::{external_workspace, Store},
 };
 
 /// Paths taken from the operator's environment.
@@ -181,9 +179,9 @@ pub fn run(cfg: &PreflightConfig) -> Result<PreflightReport, PreflightError> {
     })
 }
 
-/// Mirrors `storage_layout::configured_base` and `storage_layout::workspace` without creating
-/// anything: an output root under the locations root keeps its ledger in
-/// `QUARK_WORK_ROOT/<sha256(canonical root)>`, every other root in `<root>/.quark-work`.
+/// Mirrors `AccountPool::open_output` and `storage_layout::workspace` without creating anything:
+/// an output root under the locations root keeps its ledger in the account's own directory under
+/// `QUARK_WORK_ROOT`, every other root in `<root>/.quark-work`.
 fn check_workspace(
     root: &Path,
     cfg: &PreflightConfig,
@@ -205,9 +203,8 @@ fn check_workspace(
                 let work = work
                     .canonicalize()
                     .map_err(|_| PreflightError::new(PreflightErrorKind::Unreadable, work))?;
-                let path = work.join(hex::encode(Sha256::digest(
-                    canonical.as_os_str().as_bytes(),
-                )));
+                let path = external_workspace(&canonical, &work, key)
+                    .map_err(|_| PreflightError::new(BindingInvalid, &work))?;
                 workspace_dir(path)?
             } else {
                 None
@@ -501,13 +498,12 @@ mod tests {
             json!([{"id":"default","profile":profile(&"aa".repeat(32))},{"id":id,"profile":profile(&id),"download_root":output}]),
         );
         assert_eq!(run(&f.cfg).unwrap_err().kind, WorkspaceMissing);
-        let canonical = output.canonicalize().unwrap();
-        let external = work
-            .canonicalize()
-            .unwrap()
-            .join(hex::encode(Sha256::digest(
-                canonical.as_os_str().as_bytes(),
-            )));
+        let external = external_workspace(
+            &output.canonicalize().unwrap(),
+            &work.canonicalize().unwrap(),
+            &format!("quark:{id}"),
+        )
+        .unwrap();
         fs::create_dir_all(&external).unwrap();
         assert_eq!(run(&f.cfg).unwrap_err().kind, BindingInvalid);
         bind(&external, &format!("quark:{id}"), &id);

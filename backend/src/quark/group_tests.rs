@@ -480,7 +480,11 @@ async fn external_workspace_creates_clean_outputs_and_recovers_completed_groups(
     let f = fixture(0).await;
     let dir = tempfile::tempdir().unwrap();
     let output = dir.path().join("downloads");
-    let work = dir.path().join("metadata");
+    // Ledgers may live on another disk than the outputs (a tmpfs here, where available).
+    let other_disk = tempfile::tempdir_in("/dev/shm")
+        .or_else(|_| tempfile::tempdir())
+        .unwrap();
+    let work = other_disk.path().join("metadata");
     let m = Manager::open_store(
         super::storage::Store::open_layout(&output, Some(&work)).unwrap(),
         QuarkApi::mock(&f.m.base),
@@ -496,12 +500,11 @@ async fn external_workspace_creates_clean_outputs_and_recovers_completed_groups(
     assert!(!output.join("Collection/.quark-group-owner").exists());
     assert_eq!(fs::read(output.join("Collection/a.bin")).unwrap(), bytes(A));
     let task = m.list().await[0].clone();
-    let part = m.store.data_path(&task.id);
     let final_path = output.join(task.group.as_ref().unwrap().path.clone());
-    assert_eq!(
-        fs::metadata(&part).unwrap().ino(),
-        fs::metadata(&final_path).unwrap().ino()
-    );
+    // Only the finished files are left: no download data and no second link to them.
+    assert!(!m.store.data_path(&task.id).exists());
+    assert!(!output.join(".quark-partial").exists());
+    assert_eq!(fs::metadata(&final_path).unwrap().nlink(), 1);
     m.shutdown().await.unwrap();
     drop(m);
     let m = Manager::open_store(
@@ -653,7 +656,7 @@ async fn deleting_a_finished_group_directory_removes_the_group_and_frees_its_che
             .iter()
             .map(|t| m.store.data_path(&t.id))
             .collect::<Vec<_>>();
-        assert!(parts.iter().all(|p| p.is_file()));
+        assert!(parts.iter().all(|p| !p.exists()));
         m.shutdown().await.unwrap();
         drop(m);
         // The user deletes the finished directory while the service is stopped.
@@ -662,8 +665,6 @@ async fn deleting_a_finished_group_directory_removes_the_group_and_frees_its_che
         let m = open().await.unwrap();
         assert!(m.list().await.is_empty());
         assert!(m.list_groups().await.is_empty());
-        // The checkpoint links holding the deleted files' bytes are gone too.
-        assert!(parts.iter().all(|p| !p.exists()));
         let downloads = f.m.downloads.load(Ordering::SeqCst);
         // The same directory can be downloaded again as a new group.
         m.download_directory(source()).await.unwrap();
@@ -716,6 +717,7 @@ async fn unfinished_group_with_deleted_directory_starts_and_keeps_its_partial_do
     assert_eq!(m.list().await.len(), 2);
     assert_eq!(m.list_groups().await.len(), 1);
     assert!(partial.is_file());
+    assert_eq!(partial.parent().unwrap(), output.join(".quark-partial"));
     // The kept group still owns its name; nothing is recreated or adopted.
     assert!(matches!(
         m.download_directory(source()).await,
@@ -724,6 +726,7 @@ async fn unfinished_group_with_deleted_directory_starts_and_keeps_its_partial_do
     assert!(!output.join("Collection").exists());
     m.remove_group(&group).await.unwrap();
     assert!(m.list().await.is_empty());
+    assert!(!output.join(".quark-partial").exists());
     m.shutdown().await.unwrap();
 }
 
@@ -1487,7 +1490,7 @@ async fn completed_files_missing_together_are_not_written_off_and_can_be_retried
     assert!(m.list().await.iter().all(|t| t.status == Status::Completed));
     m.shutdown().await.unwrap();
     drop(m);
-    // They can also be retried while shown as failed: republished from the checkpoints.
+    // They can also be retried while shown as failed: they are downloaded again.
     hide(false);
     let m = manager(dir.path(), &f).await;
     assert!(m.list().await.iter().all(|t| t.status == Status::Failed));
@@ -1495,7 +1498,7 @@ async fn completed_files_missing_together_are_not_written_off_and_can_be_retried
     done(&m).await;
     assert!(m.list().await.iter().all(|t| t.status == Status::Completed));
     assert!(outputs.iter().all(|p| p.is_file()));
-    assert_eq!(f.m.downloads.load(Ordering::SeqCst), requests);
+    assert!(f.m.downloads.load(Ordering::SeqCst) > requests);
     m.shutdown().await.unwrap();
 }
 #[tokio::test]
@@ -1667,4 +1670,39 @@ async fn directory_preview_deadline_drops_blocked_requests_and_releases_the_api_
     assert!(m.list().await.is_empty());
     assert!(!dir.path().join("Collection").exists());
     m.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn shared_directory_name_reused_by_another_account_does_not_block_the_first_ledger() {
+    let f = fixture(0).await;
+    let dir = tempfile::tempdir().unwrap();
+    let output = dir.path().join("downloads");
+    let work = dir.path().join("metadata");
+    let open = |key: &'static str| {
+        let store = super::storage::Store::open_shared(&output, &work, key).unwrap();
+        Manager::open_store(store, QuarkApi::mock(&f.m.base), key.into(), 1, 1)
+    };
+    let first = open("quark:first").await.unwrap();
+    first.download_directory(source()).await.unwrap();
+    done(&first).await;
+    first.shutdown().await.unwrap();
+    drop(first);
+    let second = open("quark:second").await.unwrap();
+    // An existing directory of another account is never adopted.
+    assert!(second.download_directory(source()).await.is_err());
+    fs::remove_dir_all(output.join("Collection")).unwrap();
+    second.download_directory(source()).await.unwrap();
+    done(&second).await;
+
+    let first = open("quark:first").await.unwrap();
+    assert!(first
+        .list()
+        .await
+        .iter()
+        .all(|t| t.status == Status::Failed));
+    let group = first.list_groups().await[0].id.clone();
+    first.remove_group(&group).await.unwrap();
+    assert_eq!(fs::read(output.join("Collection/a.bin")).unwrap(), bytes(A));
+    first.shutdown().await.unwrap();
+    second.shutdown().await.unwrap();
 }

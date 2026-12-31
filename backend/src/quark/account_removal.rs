@@ -10,6 +10,7 @@ use crate::quark::{
     storage, Error, Result,
 };
 use serde::Serialize;
+use std::sync::Arc;
 
 #[derive(Serialize)]
 pub struct RemovedAccountView {
@@ -138,6 +139,10 @@ impl AccountPool {
         self.changed.send_modify(|version| *version += 1);
 
         let mut cleanup_complete = manager.discard_account_data().await.is_ok();
+        if id == LEGACY && !Arc::ptr_eq(&manager, &self.legacy) {
+            // After a location change the original workspace still names the removed account.
+            cleanup_complete &= self.legacy.store.unbind_account().is_ok();
+        }
         drop(_scan);
         drop(_op);
         if id != LEGACY {

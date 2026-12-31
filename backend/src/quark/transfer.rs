@@ -434,7 +434,8 @@ async fn finish(
     let target = store.output_path(r)?;
     let data = store.data_path(&r.id);
     let exists = storage::regular(&target)?;
-    if exists && !same_file(&data, &target)? {
+    let has_data = storage::regular(&data)?;
+    if exists && has_data && !same_file(&data, &target)? {
         return Err(Error::Conflict(
             "target already exists and is not this task's publication".into(),
         ));
@@ -442,7 +443,12 @@ async fn finish(
     if r.status == Status::Completed && !exists {
         return Err(Error::Integrity("completed target is missing".into()));
     }
-    let file = storage::open_data(&data)?;
+    // The data is dropped once published, so a file already in place is checked by content.
+    let file = if exists && !has_data {
+        storage::open_published(&target)?
+    } else {
+        storage::open_data(&data)?
+    };
     let (_file, receipt) = hash_file(file, r, cancel, emit).await?;
     if r.receipt.as_ref() != Some(&receipt) {
         return Err(Error::Integrity("publication receipt mismatch".into()));
@@ -477,12 +483,20 @@ async fn publish(
     next.status = Status::Completed;
     next.phase = Phase::Publishing;
     next.error = None;
-    persist_async(store, r, next, emit).await
+    // The published link and its ledger are durable now; only then is the other link dropped.
+    let id = r.id.clone();
+    store.save_async(&next).await?;
+    if let Err(error) = store.remove_data(&id) {
+        tracing::warn!(%id, %error, "download data left behind; retried at the next start");
+    }
+    *r = next;
+    emit(TaskView::from(&*r));
+    Ok(())
 }
 
-/// Startup check of a completed publication without rereading it: the published file must
-/// still be this task's data inode (the hard link made at publication) with the receipt's
-/// length. An in-place edit that keeps the length is only found by `verify_completed`.
+/// Startup check of a completed publication without rereading it: the published file must exist
+/// with the receipt's length, and be this task's inode if its download data was not removed yet.
+/// A change that keeps the length is only found by `verify_completed`.
 pub fn quick_check(store: &Store, r: &Record) -> Result<()> {
     let receipt = r
         .receipt
@@ -494,13 +508,10 @@ pub fn quick_check(store: &Store, r: &Record) -> Result<()> {
     }
     let target = store.output_path(r)?;
     let data = store.data_path(&r.id);
-    if !storage::regular(&data)? {
-        return Err(Error::Integrity("checkpoint data is missing".into()));
-    }
     if !storage::regular(&target)? {
         return Err(Error::Integrity("completed target is missing".into()));
     }
-    if !same_file(&data, &target)? {
+    if storage::regular(&data)? && !same_file(&data, &target)? {
         return Err(Error::Conflict(
             "target already exists and is not this task's publication".into(),
         ));
@@ -512,11 +523,11 @@ pub fn quick_check(store: &Store, r: &Record) -> Result<()> {
     }
     Ok(())
 }
-/// Full re-verification of a completed publication: `quick_check`, then rehashing its data
+/// Full re-verification of a completed publication: `quick_check`, then rehashing the file
 /// against the receipt. Writes nothing and reports no progress views.
 pub async fn verify_completed(store: &Store, r: &Record, cancel: &CancellationToken) -> Result<()> {
     quick_check(store, r)?;
-    let file = storage::open_data(&store.data_path(&r.id))?;
+    let file = storage::open_published(&store.output_path(r)?)?;
     let (_file, receipt) = hash_file(file, r, cancel, &|_| {}).await?;
     if r.receipt.as_ref() != Some(&receipt) {
         return Err(Error::Integrity("publication receipt mismatch".into()));
@@ -542,7 +553,8 @@ pub fn is_local_damage(error: &Error) -> bool {
             | "checkpoint data is missing"))
 }
 /// Discards damaged local bytes so an explicit retry downloads the file again: the published
-/// file is removed only while it is still this task's data inode, then the data, and only then
+/// file is removed only while it is still this task's data inode (once the data was dropped,
+/// a changed file is a conflict and is left for the user), then the data, and only then
 /// is the checkpoint reset (a crash in between repeats the same steps). The identity, ETag and
 /// CRC64 stay pinned, so the new copy must be the same remote version.
 pub async fn discard_damaged(
@@ -552,7 +564,6 @@ pub async fn discard_damaged(
 ) -> Result<()> {
     let target = store.output_path(r)?;
     let data = store.data_path(&r.id);
-    let task_dir = store.task_dir(&r.id);
     tokio::task::spawn_blocking(move || -> Result<()> {
         let has_data = storage::regular(&data)?;
         if storage::regular(&target)? {
@@ -566,7 +577,7 @@ pub async fn discard_damaged(
         }
         if has_data {
             fs::remove_file(&data)?;
-            storage::sync_dir(&task_dir)?;
+            storage::sync_dir(data.parent().ok_or(Error::Storage)?)?;
         }
         Ok(())
     })

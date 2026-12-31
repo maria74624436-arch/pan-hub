@@ -18,6 +18,8 @@ pub struct Store {
     pub root: PathBuf,
     work: PathBuf,
     external_work: bool,
+    /// Serializes creating a partial file with removing its directory once empty.
+    partials: std::sync::Mutex<()>,
     // Kept open for the lifetime of the manager, including all workers.
     _lock: File,
     groups: std::sync::RwLock<GroupRegistry>,
@@ -26,8 +28,11 @@ pub struct Store {
     #[cfg(test)]
     fail_group_commit: std::sync::atomic::AtomicBool,
 }
+/// Holds unfinished downloads inside an output root; removed whenever it is empty.
+pub(super) const PARTIAL_DIR: &str = ".quark-partial";
 #[path = "storage_layout.rs"]
 mod layout;
+pub(super) use layout::external_workspace;
 fn options() -> OpenOptions {
     let mut options = OpenOptions::new();
     #[cfg(unix)]
@@ -88,6 +93,13 @@ pub fn open_data(path: &Path) -> Result<File> {
         return Err(Error::Integrity("checkpoint data is missing".into()));
     }
     Ok(options().read(true).write(true).open(path)?)
+}
+/// Opens a published file for rereading only.
+pub fn open_published(path: &Path) -> Result<File> {
+    if !regular(path)? {
+        return Err(Error::Integrity("completed target is missing".into()));
+    }
+    Ok(options().read(true).open(path)?)
 }
 pub fn read_private(path: &Path) -> Result<Vec<u8>> {
     if !regular(path)? {
@@ -183,23 +195,36 @@ pub(super) fn private_dir(path: &Path) -> Result<()> {
 }
 impl Store {
     pub fn open(root: &Path) -> Result<Self> {
-        let base = layout::configured_base(root)?;
-        Self::open_layout(root, base.as_deref())
+        Self::open_workspace(root, None, None)
     }
+    /// Opens an output root that several accounts may share, with this account's own workspace
+    /// under `base`.
+    pub(super) fn open_shared(root: &Path, base: &Path, credential_ref: &str) -> Result<Self> {
+        Self::open_workspace(root, Some(base), Some(credential_ref))
+    }
+    #[cfg(test)]
     pub(super) fn open_layout(root: &Path, base: Option<&Path>) -> Result<Self> {
+        Self::open_workspace(root, base, None)
+    }
+    fn open_workspace(
+        root: &Path,
+        base: Option<&Path>,
+        credential_ref: Option<&str>,
+    ) -> Result<Self> {
         #[cfg(not(unix))]
         return Err(Error::Invalid(
             "native Quark storage currently requires POSIX".into(),
         ));
         fs::create_dir_all(root)?;
         let root = root.canonicalize()?;
-        let (work, lock, external_work) = layout::workspace(&root, base)?;
+        let (work, lock, external_work) = layout::workspace(&root, base, credential_ref)?;
         sync_dir(&work)?;
         sync_dir(&root)?;
         Ok(Self {
             root,
             work,
             external_work,
+            partials: std::sync::Mutex::new(()),
             _lock: lock,
             groups: std::sync::RwLock::new(GroupRegistry::default()),
             #[cfg(test)]
@@ -220,8 +245,49 @@ impl Store {
         }
         self.work.join(id)
     }
+    /// Bytes of an unfinished download. An external workspace may be on another disk, so its
+    /// partial files live in a hidden directory of the output root: they need the space there,
+    /// and publication links them into place.
     pub fn data_path(&self, id: &str) -> PathBuf {
-        self.task_dir(id).join("data.part")
+        let in_ledger = self.task_dir(id).join("data.part");
+        // Partial files from before that directory existed are finished where they are.
+        if !self.external_work || fs::symlink_metadata(&in_ledger).is_ok() {
+            return in_ledger;
+        }
+        self.partial_path(id)
+    }
+    fn partial_path(&self, id: &str) -> PathBuf {
+        self.root.join(PARTIAL_DIR).join(format!("{id}.part"))
+    }
+    /// Drops a task's download data; the published file is another link and stays. Not synced:
+    /// leftovers of a completed task are removed again at the next start.
+    pub fn remove_data(&self, id: &str) -> Result<()> {
+        let path = self.data_path(id);
+        if regular(&path)? {
+            fs::remove_file(&path)?;
+        }
+        self.prune_partials();
+        Ok(())
+    }
+    /// Removes the partial directory when nothing is being downloaded.
+    fn prune_partials(&self) {
+        if self.external_work {
+            let _guard = self.partials.lock().expect("partials poisoned");
+            let _ = fs::remove_dir(self.root.join(PARTIAL_DIR));
+        }
+    }
+    fn remove_partials<'a>(&self, ids: impl Iterator<Item = &'a str>) -> Result<()> {
+        if !self.external_work {
+            return Ok(());
+        }
+        for id in ids {
+            let path = self.partial_path(id);
+            if regular(&path)? {
+                fs::remove_file(path)?;
+            }
+        }
+        self.prune_partials();
+        Ok(())
     }
     #[cfg(test)]
     pub fn fail_next_save(&self) {
@@ -340,8 +406,7 @@ impl Store {
                 .collect::<Result<Vec<_>>>()?;
             if self.output_deleted_after_completion(&plan, &records)? {
                 // Every file was published and the user then deleted the whole output tree.
-                // Drop the group like an explicit delete: its checkpoint data are hard links to
-                // the deleted files and would otherwise keep all their bytes on disk.
+                // Drop the group like an explicit delete.
                 tracing::info!(
                     group = %plan.id,
                     files = records.len(),
@@ -377,13 +442,22 @@ impl Store {
         Ok(tasks)
     }
     pub fn create_data(&self, r: &Record) -> Result<File> {
+        let path = self.data_path(&r.id);
+        let parent = path.parent().ok_or(Error::Storage)?;
+        let _guard = self.partials.lock().expect("partials poisoned");
+        if self.external_work {
+            private_dir(parent)?;
+        }
         let file = options()
             .read(true)
             .write(true)
             .create_new(true)
-            .open(self.data_path(&r.id))?;
+            .open(&path)?;
         file.sync_all()?;
-        sync_dir(&self.task_dir(&r.id))?;
+        sync_dir(parent)?;
+        if self.external_work {
+            sync_dir(&self.root)?;
+        }
         Ok(file)
     }
     pub fn remove(&self, id: &str) -> Result<()> {
@@ -399,6 +473,7 @@ impl Store {
         sync_dir(&self.work)?;
         // Only known files are removed; unknown files are preserved for inspection.
         let cleanup = (|| -> Result<()> {
+            self.remove_partials(std::iter::once(id))?;
             for name in ["data.part", "task.json"] {
                 let path = tombstone.join(name);
                 if regular(&path)? {
@@ -508,6 +583,11 @@ impl Store {
                 // A directory that exists but is not ours is still refused below.
                 verify_owner(&proof, &plan.id, &fingerprint)?;
                 tracing::warn!(group = %plan.id, "download group output directory is missing");
+            } else if self.owned_by_another_group(&output, &plan.id)? {
+                // Same for a directory that another group created there since: this group's files
+                // are gone, and every later access still refuses the foreign directory.
+                verify_owner(&proof, &plan.id, &fingerprint)?;
+                tracing::warn!(group = %plan.id, "download group output directory was reused");
             } else {
                 self.check_group_owner(&proof, &output, &plan.id, &fingerprint)?;
             }
@@ -745,6 +825,7 @@ impl Store {
         }
         // A committed tombstone never comes back as a task. Unknown files are retained.
         let _ = (|| -> Result<()> {
+            self.remove_partials(plan.files.iter().map(|file| file.task_id.as_str()))?;
             for file in &plan.files {
                 let dir = tomb.join("tasks").join(&file.task_id);
                 for name in ["task.json", "data.part"] {

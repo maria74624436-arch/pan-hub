@@ -1,8 +1,8 @@
 //! On-demand full verification of completed downloads. Startup only checks completed files'
 //! metadata (`transfer::quick_check`); this rehashes every completed file against its receipt in
-//! the background and marks a file that no longer matches as failed. Retrying it republishes
-//! intact checkpoint data; bytes that were changed (an in-place edit also changes the checkpoint,
-//! which is the same inode) are discarded and downloaded again (`transfer::discard_damaged`).
+//! the background and marks a file that no longer matches as failed. Retrying it accepts a file
+//! whose content matches again and downloads a missing one again; a changed file is reported as a
+//! conflict and never deleted, because the download data is dropped once published.
 use super::{
     manager::Manager,
     model::{Status, TaskView},

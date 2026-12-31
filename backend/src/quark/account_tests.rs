@@ -1135,6 +1135,7 @@ async fn pool_download_location_persists_and_routes_new_output_without_moving_ex
         legacy.clone(),
         &dir.path().join("accounts"),
         Some(&allowed),
+        None,
     )
     .await
     .unwrap();
@@ -1170,10 +1171,14 @@ async fn pool_download_location_persists_and_routes_new_output_without_moving_ex
         "__pus=account-a",
     )
     .await;
-    let pool =
-        AccountPool::open_with_locations(legacy, &dir.path().join("accounts"), Some(&allowed))
-            .await
-            .unwrap();
+    let pool = AccountPool::open_with_locations(
+        legacy,
+        &dir.path().join("accounts"),
+        Some(&allowed),
+        None,
+    )
+    .await
+    .unwrap();
     assert_eq!(pool.download_location(None).await.unwrap().path, allowed);
     assert_eq!(
         pool.active(None)
@@ -1205,10 +1210,14 @@ async fn pool_download_location_rejects_escape_stale_accounts_and_other_account_
         .await
         .is_err());
     drop(initial);
-    let pool =
-        AccountPool::open_with_locations(legacy, &dir.path().join("accounts"), Some(&allowed))
-            .await
-            .unwrap();
+    let pool = AccountPool::open_with_locations(
+        legacy,
+        &dir.path().join("accounts"),
+        Some(&allowed),
+        None,
+    )
+    .await
+    .unwrap();
     for path in [
         dir.path().join("outside"),
         allowed.join("../escape"),
@@ -1299,10 +1308,14 @@ async fn download_location_routes_require_auth_and_reject_stale_account_headers(
     fs::create_dir(&allowed).unwrap();
     let (initial, legacy) = pool_fixture(dir.path(), &f).await;
     drop(initial);
-    let pool =
-        AccountPool::open_with_locations(legacy, &dir.path().join("accounts"), Some(&allowed))
-            .await
-            .unwrap();
+    let pool = AccountPool::open_with_locations(
+        legacy,
+        &dir.path().join("accounts"),
+        Some(&allowed),
+        None,
+    )
+    .await
+    .unwrap();
     let auth = Arc::new(crate::web_auth::WebAuthState::new(
         crate::web_auth::WebAuthConfig {
             enabled: true,
@@ -1512,6 +1525,7 @@ async fn member_parallel_budget_does_not_inherit_the_previous_accounts_lower_eff
         legacy,
         &dir.path().join("accounts"),
         Some(&allowed),
+        None,
     )
     .await
     .unwrap();
@@ -2199,3 +2213,189 @@ async fn an_account_without_credentials_is_removed_without_contacting_quark() {
     pool.shutdown().await.unwrap();
 }
 
+/// A deployment with an external workspace root: accounts share `mounted`.
+async fn shared_pool(
+    dir: &std::path::Path,
+    f: &Fixture,
+) -> (Arc<super::super::accounts::AccountPool>, Arc<Manager>) {
+    let legacy = persistent(
+        &dir.join("legacy"),
+        &dir.join("session.json"),
+        f,
+        "__pus=account-a",
+    )
+    .await;
+    legacy.account_status(false).await.unwrap();
+    fs::create_dir_all(dir.join("mounted")).unwrap();
+    fs::create_dir_all(dir.join("work")).unwrap();
+    let pool = super::super::accounts::AccountPool::open_with_locations(
+        legacy.clone(),
+        &dir.join("accounts"),
+        Some(&dir.join("mounted")),
+        Some(&dir.join("work")),
+    )
+    .await
+    .unwrap();
+    (pool, legacy)
+}
+fn shared_preflight(dir: &std::path::Path) -> super::super::preflight::PreflightConfig {
+    super::super::preflight::PreflightConfig {
+        session: dir.join("session.json"),
+        account_key: "quark:account-tests".into(),
+        download_root: dir.join("legacy"),
+        accounts_root: dir.join("accounts"),
+        locations_root: Some(dir.join("mounted")),
+        work_root: Some(dir.join("work")),
+    }
+}
+fn active_id(pool: &super::super::accounts::AccountsView) -> String {
+    pool_json(pool)["active_id"].as_str().unwrap().to_string()
+}
+
+#[tokio::test]
+async fn accounts_share_the_default_directory_with_separate_ledgers_and_no_overwrites() {
+    use super::super::model::Status;
+    let f = fixture().await;
+    let dir = tempfile::tempdir().unwrap();
+    let shared = dir.path().join("mounted");
+    let (pool, legacy) = shared_pool(dir.path(), &f).await;
+    assert_eq!(pool.download_location(None).await.unwrap().path, shared);
+    let first = {
+        let m = pool.active(None).await.unwrap();
+        let id = m
+            .create("01234567890123456789012345678901".into())
+            .await
+            .unwrap();
+        finish(&m, &id).await;
+        id
+    };
+    fs::write(shared.join("keep.txt"), b"keep").unwrap();
+    pool_qr_sign_in(&pool, &f, "b", Some("default"))
+        .await
+        .unwrap();
+    let b = active_id(&pool.list().await);
+    assert_eq!(pool.download_location(Some(&b)).await.unwrap().path, shared);
+    {
+        let m = pool.active(Some(&b)).await.unwrap();
+        assert!(m.list().await.is_empty());
+        // The same file name from another account is refused, never replaced.
+        let id = m
+            .create("01234567890123456789012345678901".into())
+            .await
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while m.get(&id).await.unwrap().status != Status::Failed {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .unwrap();
+    }
+    assert_eq!(fs::read(shared.join("job.bin")).unwrap(), b"data");
+    assert!(!shared.join(".quark-work").exists());
+    assert_eq!(fs::read_dir(dir.path().join("work")).unwrap().count(), 2);
+    pool.shutdown().await.unwrap();
+    drop(pool);
+    drop(legacy);
+
+    super::super::preflight::run(&shared_preflight(dir.path())).unwrap();
+    let (pool, _legacy) = shared_pool(dir.path(), &f).await;
+    assert_eq!(pool.active(Some(&b)).await.unwrap().list().await.len(), 1);
+    pool.switch("default", Some(&b)).await.unwrap();
+    let m = pool.active(Some("default")).await.unwrap();
+    assert_eq!(m.list().await.len(), 1);
+    assert_eq!(m.get(&first).await.unwrap().status, Status::Completed);
+    drop(m);
+    pool.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn account_with_tasks_keeps_its_private_directory_until_they_are_removed() {
+    let f = fixture().await;
+    let dir = tempfile::tempdir().unwrap();
+    let shared = dir.path().join("mounted");
+    let private = dir.path().join("legacy");
+    let (pool, legacy) = pool_fixture(dir.path(), &f).await;
+    let id = legacy
+        .create("01234567890123456789012345678901".into())
+        .await
+        .unwrap();
+    finish(&legacy, &id).await;
+    pool.shutdown().await.unwrap();
+    drop(pool);
+    drop(legacy);
+    let (pool, legacy) = shared_pool(dir.path(), &f).await;
+    assert_eq!(pool.download_location(None).await.unwrap().path, private);
+    pool.active(None).await.unwrap().remove(&id).await.unwrap();
+    pool.shutdown().await.unwrap();
+    drop(pool);
+    drop(legacy);
+    let (pool, _legacy) = shared_pool(dir.path(), &f).await;
+    assert_eq!(pool.download_location(None).await.unwrap().path, shared);
+    assert_eq!(fs::read(private.join("job.bin")).unwrap(), b"data");
+    assert!(!shared.join("job.bin").exists());
+    pool.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn workspace_named_after_the_root_stays_with_its_account_when_others_join() {
+    use super::super::storage::Store;
+    let f = fixture().await;
+    let dir = tempfile::tempdir().unwrap();
+    let (shared, work) = (dir.path().join("mounted"), dir.path().join("work"));
+    // The layout used before directories could be shared, owned by someone else.
+    let store = Store::open_layout(&shared, Some(&work)).unwrap();
+    store.bind_account("quark:first", &"f".repeat(64)).unwrap();
+    drop(store);
+    let old = fs::read_dir(&work).unwrap().next().unwrap().unwrap().path();
+    let (pool, _legacy) = shared_pool(dir.path(), &f).await;
+    assert_eq!(pool.download_location(None).await.unwrap().path, shared);
+    assert_eq!(fs::read_dir(&work).unwrap().count(), 2);
+    let store = Store::open_shared(&shared, &work, "quark:first").unwrap();
+    assert_eq!(fs::read_dir(&work).unwrap().count(), 2);
+    assert_eq!(
+        store.account_binding().unwrap(),
+        Store::read_account_binding(&old).unwrap()
+    );
+    pool.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn removed_builtin_account_with_the_shared_directory_restarts_and_signs_in_again() {
+    let f = fixture().await;
+    let dir = tempfile::tempdir().unwrap();
+    let (pool, legacy) = shared_pool(dir.path(), &f).await;
+    let removed = pool
+        .remove_account("default", Some("default"))
+        .await
+        .unwrap();
+    assert!(removed.cleanup_complete);
+    pool.shutdown().await.unwrap();
+    drop(pool);
+    drop(legacy);
+    super::super::preflight::run(&shared_preflight(dir.path())).unwrap();
+    let session = dir.path().join("session.json");
+    let value = serde_json::from_slice(&storage::read_private(&session).unwrap()).unwrap();
+    let legacy = Manager::open(
+        &dir.path().join("legacy"),
+        QuarkApi::new(value, Some(session), true).unwrap(),
+        "quark:account-tests".into(),
+    )
+    .await
+    .unwrap();
+    let pool = super::super::accounts::AccountPool::open_with_locations(
+        legacy.clone(),
+        &dir.path().join("accounts"),
+        Some(&dir.path().join("mounted")),
+        Some(&dir.path().join("work")),
+    )
+    .await
+    .unwrap();
+    pool_qr_sign_in(&pool, &f, "b", Some("default"))
+        .await
+        .unwrap();
+    pool.shutdown().await.unwrap();
+    drop(pool);
+    drop(legacy);
+    super::super::preflight::run(&shared_preflight(dir.path())).unwrap();
+}

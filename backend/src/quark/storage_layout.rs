@@ -3,10 +3,7 @@ use super::*;
 use sha2::{Digest, Sha256};
 use std::{
     os::fd::AsRawFd,
-    os::unix::{
-        ffi::OsStrExt,
-        fs::{MetadataExt, OpenOptionsExt},
-    },
+    os::unix::{ffi::OsStrExt, fs::OpenOptionsExt},
 };
 
 const ATTRIBUTE: &[u8] = b"user.quark-group-owner\0";
@@ -20,29 +17,30 @@ unsafe fn get_attribute(fd: libc::c_int, buffer: *mut libc::c_void, length: usiz
         libc::fgetxattr(fd, ATTRIBUTE.as_ptr().cast(), buffer, length)
     }
 }
-pub(super) fn configured_base(root: &Path) -> Result<Option<PathBuf>> {
-    let Some(base) = std::env::var_os("QUARK_WORK_ROOT") else {
-        return Ok(None);
-    };
-    let allowed = std::env::var_os("QUARK_DOWNLOAD_LOCATIONS_ROOT")
-        .map(PathBuf::from)
-        .ok_or_else(|| {
-            Error::Invalid("QUARK_WORK_ROOT requires QUARK_DOWNLOAD_LOCATIONS_ROOT".into())
-        })?;
-    // Legacy private account roots are retained as-is; externally selected output
-    // paths all use the configured workspace root, on the same mounted filesystem.
-    let root = if root.try_exists()? {
-        root.canonicalize()?
-    } else {
-        root.to_path_buf()
-    };
-    if root.starts_with(allowed.canonicalize()?) {
-        Ok(Some(base.into()))
-    } else {
-        Ok(None)
+/// Workspace of `credential_ref` for a canonical output root. Accounts may share an output
+/// root, so each gets its own ledger directory. Workspaces created before roots could be shared
+/// are named after the root alone; the account bound to such a workspace keeps using it.
+/// Read-only: preflight uses it too.
+pub(in crate::quark) fn external_workspace(
+    root: &Path,
+    base: &Path,
+    credential_ref: &str,
+) -> Result<PathBuf> {
+    let unscoped = base.join(hex::encode(Sha256::digest(root.as_os_str().as_bytes())));
+    if Store::read_account_binding(&unscoped)?.is_some_and(|(owner, _)| owner == credential_ref) {
+        return Ok(unscoped);
     }
+    let mut hash = Sha256::new();
+    hash.update(root.as_os_str().as_bytes());
+    hash.update([0]);
+    hash.update(credential_ref.as_bytes());
+    Ok(base.join(hex::encode(hash.finalize())))
 }
-pub(super) fn workspace(root: &Path, base: Option<&Path>) -> Result<(PathBuf, File, bool)> {
+pub(super) fn workspace(
+    root: &Path,
+    base: Option<&Path>,
+    credential_ref: Option<&str>,
+) -> Result<(PathBuf, File, bool)> {
     let legacy = root.join(".quark-work");
     let Some(base) = base else {
         private_dir(&legacy)?;
@@ -54,15 +52,15 @@ pub(super) fn workspace(root: &Path, base: Option<&Path>) -> Result<(PathBuf, Fi
     }
     private_dir(base)?;
     let base = base.canonicalize()?;
-    if root.starts_with(&base)
-        || base.starts_with(root)
-        || fs::metadata(root)?.dev() != fs::metadata(&base)?.dev()
-    {
+    if root.starts_with(&base) || base.starts_with(root) {
         return Err(Error::Invalid(
-            "workspace must be separate from outputs on the same filesystem".into(),
+            "workspace must be separate from outputs".into(),
         ));
     }
-    let work = base.join(hex::encode(Sha256::digest(root.as_os_str().as_bytes())));
+    let work = match credential_ref {
+        Some(credential_ref) => external_workspace(root, &base, credential_ref)?,
+        None => base.join(hex::encode(Sha256::digest(root.as_os_str().as_bytes()))),
+    };
     let legacy_exists = match fs::symlink_metadata(&legacy) {
         Ok(_) => true,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
@@ -75,6 +73,12 @@ pub(super) fn workspace(root: &Path, base: Option<&Path>) -> Result<(PathBuf, Fi
             ));
         }
         let lock = workspace_lock(&legacy.join("service.lock"))?;
+        let owner = Store::read_account_binding(&legacy)?;
+        if credential_ref.is_some_and(|key| owner.is_some_and(|(owner, _)| owner != key)) {
+            return Err(Error::Conflict(
+                "the output root holds another account's workspace; left untouched".into(),
+            ));
+        }
         if work.try_exists()? {
             return Err(Error::Conflict(
                 "both legacy and external workspaces exist; left untouched".into(),
@@ -169,6 +173,20 @@ fn set_attribute(file: &File, bytes: &[u8]) -> Result<()> {
     Ok(())
 }
 impl Store {
+    /// Whether `output` was created by a different download group. With a shared output root,
+    /// another account may reuse the name after this group's directory was deleted.
+    pub(super) fn owned_by_another_group(&self, output: &Path, plan_id: &str) -> Result<bool> {
+        if !self.external_work || !fs::symlink_metadata(output)?.is_dir() {
+            return Ok(false);
+        }
+        let Some(bytes) = attribute(&directory(output)?)? else {
+            return Ok(false);
+        };
+        Ok(serde_json::from_slice::<serde_json::Value>(&bytes)
+            .ok()
+            .and_then(|owner| owner["group_id"].as_str().map(str::to_owned))
+            .is_some_and(|id| crate::quark::plan::uuid(&id) && id != plan_id))
+    }
     pub(super) fn create_group_owner(&self, proof: &Path, output: &Path) -> Result<()> {
         if self.external_work {
             set_attribute(&directory(output)?, &read_private(proof)?)
