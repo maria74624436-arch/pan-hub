@@ -614,15 +614,17 @@ async fn external_ownership_rejects_replaced_directories_without_adopting_them()
     drop(m);
     fs::rename(output.join("Collection"), output.join("old-output")).unwrap();
     fs::create_dir(output.join("Collection")).unwrap();
-    assert!(Manager::open_store(
+    let m = Manager::open_store(
         super::storage::Store::open_layout(&output, Some(&work)).unwrap(),
         QuarkApi::mock(&f.m.base),
         "quark:groups".into(),
         1,
-        1
+        1,
     )
     .await
-    .is_err());
+    .unwrap();
+    assert!(m.list().await.iter().all(|t| t.status == Status::Failed));
+    m.shutdown().await.unwrap();
     assert!(fs::read_dir(output.join("Collection"))
         .unwrap()
         .next()
@@ -663,6 +665,14 @@ async fn deleting_a_finished_group_directory_removes_the_group_and_frees_its_che
         fs::remove_dir_all(output.join("Collection")).unwrap();
 
         let m = open().await.unwrap();
+        if external {
+            // The ledgers may outlive an output disk that is not mounted: nothing is forgotten.
+            let tasks = m.list().await;
+            assert_eq!(tasks.len(), 2);
+            assert!(tasks.iter().all(|t| t.status == Status::Failed));
+            let group = m.list_groups().await[0].id.clone();
+            m.remove_group(&group).await.unwrap();
+        }
         assert!(m.list().await.is_empty());
         assert!(m.list_groups().await.is_empty());
         let downloads = f.m.downloads.load(Ordering::SeqCst);
@@ -773,15 +783,17 @@ async fn complete_legacy_groups_migrate_without_copying_or_deleting_body_inodes(
         b"keep unrelated evidence",
     )
     .unwrap();
-    assert!(Manager::open_store(
+    let m = Manager::open_store(
         super::storage::Store::open_layout(&output, Some(&work)).unwrap(),
         QuarkApi::mock(&f.m.base),
         "quark:groups".into(),
         1,
-        1
+        1,
     )
     .await
-    .is_err());
+    .unwrap();
+    assert!(m.list().await.iter().all(|t| t.status == Status::Failed));
+    m.shutdown().await.unwrap();
     assert_eq!(
         fs::read(output.join("Collection/.quark-group-owner")).unwrap(),
         b"keep unrelated evidence"
@@ -1705,4 +1717,144 @@ async fn shared_directory_name_reused_by_another_account_does_not_block_the_firs
     assert_eq!(fs::read(output.join("Collection/a.bin")).unwrap(), bytes(A));
     first.shutdown().await.unwrap();
     second.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn unmounted_output_disk_never_loses_completed_groups() {
+    let f = fixture(0).await;
+    let dir = tempfile::tempdir().unwrap();
+    let output = dir.path().join("downloads");
+    let work = dir.path().join("metadata");
+    let open = || {
+        Manager::open_store(
+            super::storage::Store::open_shared(&output, &work, "quark:groups").unwrap(),
+            QuarkApi::mock(&f.m.base),
+            "quark:groups".into(),
+            1,
+            1,
+        )
+    };
+    let m = open().await.unwrap();
+    m.download_directory(source()).await.unwrap();
+    done(&m).await;
+    m.shutdown().await.unwrap();
+    drop(m);
+    let requests = f.m.downloads.load(Ordering::SeqCst);
+    // The disk is not mounted: an empty mount point is all there is.
+    fs::rename(&output, dir.path().join("disk")).unwrap();
+    fs::create_dir(&output).unwrap();
+    let m = open().await.unwrap();
+    assert!(m.list().await.iter().all(|t| t.status == Status::Failed));
+    m.shutdown().await.unwrap();
+    drop(m);
+    fs::remove_dir_all(&output).unwrap();
+    fs::rename(dir.path().join("disk"), &output).unwrap();
+    let m = open().await.unwrap();
+    assert_eq!(m.list().await.len(), 2);
+    assert!(m.list().await.iter().all(|t| t.status == Status::Completed));
+    assert_eq!(f.m.downloads.load(Ordering::SeqCst), requests);
+    m.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn file_that_took_a_deleted_groups_name_does_not_block_the_ledger() {
+    let f = fixture(0).await;
+    let dir = tempfile::tempdir().unwrap();
+    let output = dir.path().join("downloads");
+    let work = dir.path().join("metadata");
+    let open = || {
+        Manager::open_store(
+            super::storage::Store::open_shared(&output, &work, "quark:groups").unwrap(),
+            QuarkApi::mock(&f.m.base),
+            "quark:groups".into(),
+            1,
+            1,
+        )
+    };
+    let m = open().await.unwrap();
+    m.download_directory(source()).await.unwrap();
+    done(&m).await;
+    m.shutdown().await.unwrap();
+    drop(m);
+    fs::remove_dir_all(output.join("Collection")).unwrap();
+    fs::write(output.join("Collection"), b"someone else").unwrap();
+    let m = open().await.unwrap();
+    assert!(m.list().await.iter().all(|t| t.status == Status::Failed));
+    let group = m.list_groups().await[0].id.clone();
+    m.remove_group(&group).await.unwrap();
+    assert_eq!(
+        fs::read(output.join("Collection")).unwrap(),
+        b"someone else"
+    );
+    m.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn partial_data_in_a_ledger_on_another_disk_is_moved_and_published() {
+    let f = fixture(0).await;
+    f.m.delay.store(100, Ordering::SeqCst);
+    let dir = tempfile::tempdir().unwrap();
+    let output = dir.path().join("downloads");
+    let other_disk = tempfile::tempdir_in("/dev/shm")
+        .or_else(|_| tempfile::tempdir())
+        .unwrap();
+    let work = other_disk.path().join("metadata");
+    let store = super::storage::Store::open_shared(&output, &work, "quark:groups").unwrap();
+    let m = Manager::open_store(
+        store,
+        QuarkApi::mock(&f.m.base),
+        "quark:groups".into(),
+        1,
+        1,
+    )
+    .await
+    .unwrap();
+    let group = m.download_directory(source()).await.unwrap();
+    wait(&m, |tasks| tasks.iter().any(|t| t.downloaded_size > 0)).await;
+    m.pause_all().await.unwrap();
+    // Recreate the older layout: the data sits in the ledger directory.
+    let mut moved = 0;
+    for task in m.list().await {
+        let partial = m.store.data_path(&task.id);
+        if partial.is_file() {
+            let old = m.store.task_dir(&task.id).join("data.part");
+            fs::copy(&partial, &old).unwrap();
+            fs::remove_file(&partial).unwrap();
+            moved += 1;
+        }
+    }
+    assert!(moved > 0);
+    f.m.delay.store(0, Ordering::SeqCst);
+    m.resume_group(&group, false).await.unwrap();
+    done(&m).await;
+    assert_eq!(fs::read(output.join("Collection/a.bin")).unwrap(), bytes(A));
+    assert_eq!(
+        fs::read(output.join("Collection/nested/b.bin")).unwrap(),
+        bytes(B)
+    );
+    assert!(!output.join(".quark-partial").exists());
+    for task in m.list().await {
+        assert!(!m.store.task_dir(&task.id).join("data.part").exists());
+    }
+    m.shutdown().await.unwrap();
+}
+
+#[test]
+fn accounts_sharing_a_root_never_remove_the_partial_directory_under_each_other() {
+    let dir = tempfile::tempdir().unwrap();
+    let work = dir.path().join("work");
+    std::thread::scope(|scope| {
+        for key in ["quark:a", "quark:b", "quark:c"] {
+            let store =
+                super::storage::Store::open_shared(&dir.path().join("out"), &work, key).unwrap();
+            scope.spawn(move || {
+                let id = uuid::Uuid::new_v4().to_string();
+                for _ in 0..200 {
+                    drop(store.create_data(&id).unwrap());
+                    store.remove_data(&id).unwrap();
+                }
+            });
+        }
+    });
+    assert!(!dir.path().join("out/.quark-partial").exists());
 }

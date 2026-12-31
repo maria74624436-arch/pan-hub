@@ -425,6 +425,18 @@ fn same_file(a: &std::path::Path, b: &std::path::Path) -> Result<bool> {
         Err(Error::Storage)
     }
 }
+/// Moves data left in an external ledger next to the outputs, so that it can be published.
+async fn settle_data(store: &Store, r: &Record, cancel: &CancellationToken) -> Result<()> {
+    let Some((from, to)) = store.stranded_data(&r.id)? else {
+        return Ok(());
+    };
+    let cancel = cancel.clone();
+    tokio::task::spawn_blocking(move || {
+        storage::relocate_data(&from, &to, || cancel.is_cancelled())
+    })
+    .await
+    .map_err(|_| Error::Storage)?
+}
 async fn finish(
     store: &Store,
     r: &mut Record,
@@ -432,6 +444,7 @@ async fn finish(
     emit: &impl Fn(TaskView),
 ) -> Result<()> {
     let target = store.output_path(r)?;
+    settle_data(store, r, cancel).await?;
     let data = store.data_path(&r.id);
     let exists = storage::regular(&target)?;
     let has_data = storage::regular(&data)?;
@@ -676,11 +689,12 @@ pub async fn prepare(
         return Err(Error::Conflict("target already exists".into()));
     }
     persist_async(store, r, next, emit).await?;
+    settle_data(store, r, cancel).await?;
     let data = store.data_path(&r.id);
     let file = if storage::regular(&data)? {
         storage::open_data(&data)?
     } else if r.committed == 0 {
-        store.create_data(r)?
+        store.create_data(&r.id)?
     } else {
         return Err(Error::Integrity("committed data is missing".into()));
     };

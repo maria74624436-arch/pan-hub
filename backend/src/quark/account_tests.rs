@@ -2399,3 +2399,40 @@ async fn removed_builtin_account_with_the_shared_directory_restarts_and_signs_in
     drop(legacy);
     super::super::preflight::run(&shared_preflight(dir.path())).unwrap();
 }
+
+#[tokio::test]
+async fn sign_in_falls_back_to_a_private_directory_when_the_shared_one_is_unusable() {
+    use super::super::storage::Store;
+    let f = fixture().await;
+    let dir = tempfile::tempdir().unwrap();
+    let shared = dir.path().join("mounted");
+    // Another account's workspace from before ledgers moved out of the output root.
+    let store = Store::open(&shared).unwrap();
+    store.bind_account("quark:other", &"f".repeat(64)).unwrap();
+    drop(store);
+    let (pool, legacy) = shared_pool(dir.path(), &f).await;
+    assert_eq!(
+        pool.download_location(None).await.unwrap().path,
+        dir.path().join("legacy")
+    );
+    pool_qr_sign_in(&pool, &f, "b", Some("default"))
+        .await
+        .unwrap();
+    let b = active_id(&pool.list().await);
+    let private = dir.path().join("accounts").join(&b).join("downloads");
+    assert_eq!(
+        pool.download_location(Some(&b)).await.unwrap().path,
+        private
+    );
+    assert!(shared.join(".quark-work/account.json").is_file());
+    pool.shutdown().await.unwrap();
+    drop(pool);
+    drop(legacy);
+    super::super::preflight::run(&shared_preflight(dir.path())).unwrap();
+    // Once that workspace is gone, both accounts move to the shared directory.
+    fs::remove_dir_all(shared.join(".quark-work")).unwrap();
+    let (pool, _legacy) = shared_pool(dir.path(), &f).await;
+    assert_eq!(pool.download_location(Some(&b)).await.unwrap().path, shared);
+    assert_eq!(fs::read_dir(&shared).unwrap().count(), 0);
+    pool.shutdown().await.unwrap();
+}

@@ -48,9 +48,30 @@ impl AccountPool {
         }
     }
 
-    /// Where a newly added account downloads: the shared directory, or its private one.
-    pub(super) fn new_account_root(&self) -> Option<PathBuf> {
-        self.shared_root().map(Path::to_path_buf)
+    /// Opens a newly added account on the shared directory, or on its private one when the
+    /// shared one cannot be used, so that signing in never depends on it.
+    pub(super) async fn open_new_account(&self, id: &str) -> Result<Arc<Manager>> {
+        if let Some(shared) = self.shared_root() {
+            let opened = match Store::probe_shared(shared) {
+                Ok(()) => self.open_manager(id, Some(shared)).await,
+                Err(error) => Err(error),
+            };
+            match opened {
+                Ok(manager) => return Ok(manager),
+                Err(error) => tracing::warn!(
+                    %error,
+                    "shared download directory unavailable; new account uses a private one"
+                ),
+            }
+        }
+        self.open_manager(id, None).await
+    }
+
+    /// What the index records for an account that was opened by `open_new_account`.
+    pub(super) fn recorded_root(&self, manager: &Manager) -> Option<PathBuf> {
+        self.shared_root()
+            .filter(|shared| *shared == manager.store.root)
+            .map(Path::to_path_buf)
     }
 
     /// Accounts that never chose a directory move from their private default to the shared one.
@@ -60,6 +81,18 @@ impl AccountPool {
         let Some(shared) = self.shared_root().map(Path::to_path_buf) else {
             return Ok(());
         };
+        if state
+            .index
+            .accounts
+            .iter()
+            .all(|a| a.download_root.is_some())
+        {
+            return Ok(());
+        }
+        if let Err(error) = Store::probe_shared(&shared) {
+            tracing::warn!(%error, "shared download directory unavailable; accounts keep theirs");
+            return Ok(());
+        }
         let mut index = state.index.clone();
         let mut changed = false;
         for saved in &mut index.accounts {
@@ -231,6 +264,9 @@ impl AccountPool {
             self.validate_locations(&index)?;
             // Verify binding and emptiness before Manager::open can recover checkpoints.
             let store = self.open_output(&path, &old.credential_ref)?;
+            if self.shared_root().is_some() {
+                Store::probe_shared(&path)?;
+            }
             let binding = old.store.account_binding()?;
             let destination_binding = store.account_binding()?;
             if destination_binding.is_some() && destination_binding != binding {

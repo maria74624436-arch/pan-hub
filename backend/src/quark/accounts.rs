@@ -520,8 +520,7 @@ impl AccountPool {
         } else if state.index.accounts.iter().any(|a| a.id == id) {
             self.load(state, &id).await?
         } else {
-            self.open_manager(&id, self.new_account_root().as_deref())
-                .await?
+            self.open_new_account(&id).await?
         };
         // A successful candidate cannot adopt another account's existing checkpoint root.
         if target
@@ -574,7 +573,7 @@ impl AccountPool {
             index.accounts.push(Saved {
                 id: id.clone(),
                 profile: Some(profile.clone()),
-                download_root: self.new_account_root(),
+                download_root: self.recorded_root(&target),
             });
         }
         // Keep ownership of private locks even if the later index fsync fails; retry can reuse it.

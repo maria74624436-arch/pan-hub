@@ -18,8 +18,6 @@ pub struct Store {
     pub root: PathBuf,
     work: PathBuf,
     external_work: bool,
-    /// Serializes creating a partial file with removing its directory once empty.
-    partials: std::sync::Mutex<()>,
     // Kept open for the lifetime of the manager, including all workers.
     _lock: File,
     groups: std::sync::RwLock<GroupRegistry>,
@@ -30,6 +28,59 @@ pub struct Store {
 }
 /// Holds unfinished downloads inside an output root; removed whenever it is empty.
 pub(super) const PARTIAL_DIR: &str = ".quark-partial";
+/// Serializes creating a partial file with removing that directory once empty. Accounts can
+/// share an output root, so this covers every store of the process.
+static PARTIALS: std::sync::Mutex<()> = std::sync::Mutex::new(());
+fn partials_lock() -> std::sync::MutexGuard<'static, ()> {
+    PARTIALS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+/// Moves partial data between directories, copying it when they are on different disks or
+/// mounts. The source goes last, so an interruption repeats the move.
+pub(super) fn relocate_data(from: &Path, to: &Path, cancelled: impl Fn() -> bool) -> Result<()> {
+    let parent = to.parent().ok_or(Error::Storage)?;
+    let tmp = to.with_extension("part.tmp");
+    let guard = partials_lock();
+    private_dir(parent)?;
+    for stale in [&tmp, to] {
+        if regular(stale)? {
+            fs::remove_file(stale)?;
+        }
+    }
+    match fs::hard_link(from, to) {
+        Ok(()) => drop(guard),
+        Err(error) if error.raw_os_error() == Some(libc::EXDEV) => {
+            let mut target = options().write(true).create_new(true).open(&tmp)?;
+            drop(guard);
+            let copied = (|| -> Result<()> {
+                let mut source = options().read(true).open(from)?;
+                let mut buffer = vec![0; 4 * 1024 * 1024];
+                loop {
+                    if cancelled() {
+                        return Err(Error::Cancelled);
+                    }
+                    let n = source.read(&mut buffer)?;
+                    if n == 0 {
+                        break;
+                    }
+                    target.write_all(&buffer[..n])?;
+                }
+                target.sync_all()?;
+                fs::rename(&tmp, to)?;
+                Ok(())
+            })();
+            if copied.is_err() {
+                let _ = fs::remove_file(&tmp);
+            }
+            copied?;
+        }
+        Err(error) => return Err(error.into()),
+    }
+    sync_dir(parent)?;
+    fs::remove_file(from)?;
+    sync_dir(from.parent().ok_or(Error::Storage)?)
+}
 #[path = "storage_layout.rs"]
 mod layout;
 pub(super) use layout::external_workspace;
@@ -224,7 +275,6 @@ impl Store {
             root,
             work,
             external_work,
-            partials: std::sync::Mutex::new(()),
             _lock: lock,
             groups: std::sync::RwLock::new(GroupRegistry::default()),
             #[cfg(test)]
@@ -245,12 +295,15 @@ impl Store {
         }
         self.work.join(id)
     }
+    pub(super) fn external_work(&self) -> bool {
+        self.external_work
+    }
     /// Bytes of an unfinished download. An external workspace may be on another disk, so its
     /// partial files live in a hidden directory of the output root: they need the space there,
     /// and publication links them into place.
     pub fn data_path(&self, id: &str) -> PathBuf {
         let in_ledger = self.task_dir(id).join("data.part");
-        // Partial files from before that directory existed are finished where they are.
+        // Data from before that directory existed; `stranded_data` moves it before it is used.
         if !self.external_work || fs::symlink_metadata(&in_ledger).is_ok() {
             return in_ledger;
         }
@@ -258,6 +311,13 @@ impl Store {
     }
     fn partial_path(&self, id: &str) -> PathBuf {
         self.root.join(PARTIAL_DIR).join(format!("{id}.part"))
+    }
+    /// Where a task's data is and must be moved to, if it is still in an external ledger, from
+    /// which it might not be publishable (hard links cannot cross disks or mounts).
+    pub(super) fn stranded_data(&self, id: &str) -> Result<Option<(PathBuf, PathBuf)>> {
+        let in_ledger = self.task_dir(id).join("data.part");
+        Ok((self.external_work && regular(&in_ledger)?)
+            .then(|| (in_ledger, self.partial_path(id))))
     }
     /// Drops a task's download data; the published file is another link and stays. Not synced:
     /// leftovers of a completed task are removed again at the next start.
@@ -272,7 +332,7 @@ impl Store {
     /// Removes the partial directory when nothing is being downloaded.
     fn prune_partials(&self) {
         if self.external_work {
-            let _guard = self.partials.lock().expect("partials poisoned");
+            let _guard = partials_lock();
             let _ = fs::remove_dir(self.root.join(PARTIAL_DIR));
         }
     }
@@ -282,8 +342,10 @@ impl Store {
         }
         for id in ids {
             let path = self.partial_path(id);
-            if regular(&path)? {
-                fs::remove_file(path)?;
+            for path in [path.with_extension("part.tmp"), path] {
+                if regular(&path)? {
+                    fs::remove_file(path)?;
+                }
             }
         }
         self.prune_partials();
@@ -441,10 +503,10 @@ impl Store {
         }
         Ok(tasks)
     }
-    pub fn create_data(&self, r: &Record) -> Result<File> {
-        let path = self.data_path(&r.id);
+    pub fn create_data(&self, id: &str) -> Result<File> {
+        let path = self.data_path(id);
         let parent = path.parent().ok_or(Error::Storage)?;
-        let _guard = self.partials.lock().expect("partials poisoned");
+        let _guard = partials_lock();
         if self.external_work {
             private_dir(parent)?;
         }
@@ -580,14 +642,22 @@ impl Store {
                 // The finished output tree was deleted or moved away. That must not stop the
                 // whole service: the group still loads, each child's startup check reports its
                 // file as missing, and ownership is checked again before anything is published.
-                // A directory that exists but is not ours is still refused below.
                 verify_owner(&proof, &plan.id, &fingerprint)?;
                 tracing::warn!(group = %plan.id, "download group output directory is missing");
-            } else if self.owned_by_another_group(&output, &plan.id)? {
-                // Same for a directory that another group created there since: this group's files
-                // are gone, and every later access still refuses the foreign directory.
+            } else if self.external_work {
+                // Same for something else that took the name since, which is likely in a shared
+                // root: this group's files are gone. It is not adopted: every later access checks
+                // ownership again, so the children fail and nothing there is touched.
                 verify_owner(&proof, &plan.id, &fingerprint)?;
-                tracing::warn!(group = %plan.id, "download group output directory was reused");
+                let foreign = !fs::symlink_metadata(&output)?.is_dir()
+                    || match self.check_group_owner(&proof, &output, &plan.id, &fingerprint) {
+                        Ok(()) => false,
+                        Err(Error::Conflict(_)) => true,
+                        Err(error) => return Err(error),
+                    };
+                if foreign {
+                    tracing::warn!(group = %plan.id, "download group output name was reused");
+                }
             } else {
                 self.check_group_owner(&proof, &output, &plan.id, &fingerprint)?;
             }
@@ -786,11 +856,13 @@ impl Store {
             Ok(self.root.join(&identity.file_name))
         }
     }
-    /// A finished group whose whole output directory is gone. The workspace shares the outputs'
-    /// filesystem and was just read, so this is a deletion, not storage that is not mounted.
+    /// A finished group whose whole output directory is gone. Only for a workspace inside the
+    /// output root: it was just read, so this is a deletion, not storage that is not mounted. An
+    /// external workspace cannot tell, so its groups stay (as failed) until the user removes them.
     /// Groups with unfinished children are kept: their partial downloads are not discarded.
     fn output_deleted_after_completion(&self, plan: &GroupPlan, records: &[Record]) -> Result<bool> {
-        Ok(!records.is_empty()
+        Ok(!self.external_work
+            && !records.is_empty()
             && records
                 .iter()
                 .all(|r| r.receipt.is_some() && r.status == super::model::Status::Completed)

@@ -214,7 +214,9 @@ impl Manager {
         // Many completed files vanishing at once (or unreadable) looks like storage that is not
         // mounted yet: they show as failed but their ledgers stay completed, so a restart after
         // the storage is back restores them. They can still be retried.
-        let outage = missing >= STORAGE_OUTAGE_MIN && missing * 2 >= completed;
+        // Ledgers on another disk survive an outage of the outputs, where everything is missing.
+        let outage = (missing >= STORAGE_OUTAGE_MIN && missing * 2 >= completed)
+            || (store.external_work() && missing > 0 && missing == completed);
         let mut failed = Vec::new();
         for (index, gone, unreadable) in damaged {
             let record = &mut records[index];

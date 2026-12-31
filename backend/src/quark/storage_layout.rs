@@ -173,19 +173,20 @@ fn set_attribute(file: &File, bytes: &[u8]) -> Result<()> {
     Ok(())
 }
 impl Store {
-    /// Whether `output` was created by a different download group. With a shared output root,
-    /// another account may reuse the name after this group's directory was deleted.
-    pub(super) fn owned_by_another_group(&self, output: &Path, plan_id: &str) -> Result<bool> {
-        if !self.external_work || !fs::symlink_metadata(output)?.is_dir() {
-            return Ok(false);
-        }
-        let Some(bytes) = attribute(&directory(output)?)? else {
-            return Ok(false);
-        };
-        Ok(serde_json::from_slice::<serde_json::Value>(&bytes)
-            .ok()
-            .and_then(|owner| owner["group_id"].as_str().map(str::to_owned))
-            .is_some_and(|id| crate::quark::plan::uuid(&id) && id != plan_id))
+    /// Checks that `root` supports what an external workspace needs from it: hard links for
+    /// publication and user xattrs for the ownership of directory downloads.
+    pub(in crate::quark) fn probe_shared(root: &Path) -> Result<()> {
+        let probe = root.join(format!(".quark-probe-{}", uuid::Uuid::new_v4()));
+        fs::create_dir(&probe)?;
+        let result = (|| {
+            set_attribute(&directory(&probe)?, b"probe")?;
+            let file = probe.join("file");
+            options().write(true).create_new(true).open(&file)?;
+            fs::hard_link(&file, probe.join("link"))?;
+            Ok(())
+        })();
+        let _ = fs::remove_dir_all(&probe);
+        result
     }
     pub(super) fn create_group_owner(&self, proof: &Path, output: &Path) -> Result<()> {
         if self.external_work {
